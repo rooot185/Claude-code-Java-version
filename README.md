@@ -1,0 +1,114 @@
+# RoootClaude
+
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S0：项目骨架与进程间通信**。
+
+S0 已经把 CLI 和 Core 分成两个进程，但还不会调用大模型、执行工具或订阅事件。这些能力会按后续阶段逐步加入。
+
+## 从一次 ping 看架构
+
+```text
+rooot-cli（普通 Java 进程）
+    │  按配置连接本机 TCP；发送一行 JSON-RPC 请求
+    ▼
+rooot-core（Spring Boot 进程）
+    │  读取一行 → 校验请求 → 分发 core.ping → 写回一行响应
+    ▼
+rooot-cli 解析响应并展示 pong、服务版本、运行时长和往返耗时
+```
+
+| 模块 | 职责 | 关键位置 |
+| --- | --- | --- |
+| `rooot-common` | CLI 和 Core 共用的配置、协议模型、JSON 编解码 | `ConfigLoader`、`JsonCodec`、协议 records |
+| `rooot-core` | 后台进程，负责接受 TCP 连接和处理请求 | `RoootCoreApplication`、`SocketServer`、`RpcDispatcher` |
+| `rooot-cli` | 用户输入命令的独立客户端 | `RoootCli` |
+
+Core 的一个普通线程负责等待新连接，客户端连接由 Java 21 的虚拟线程处理。普通线程保证后台进程可以持续运行；虚拟线程让每个连接可以按顺序读写，同时不阻塞其他连接。
+
+CLI 的可执行 JAR 复用了 Spring Boot 的 Maven 打包插件来携带依赖，但它运行的是普通 Java `main` 方法，不会启动 Spring 容器。
+
+## 环境要求
+
+- JDK 21。
+- Maven 3.9.9，或其他与 Spring Boot 4.1.3 兼容的 Maven 版本。
+- Windows 可直接使用下面的 `.cmd` 启动脚本；其他系统可以运行对应的 `java -jar` 命令。
+- S0 不需要大模型账号、API 密钥或数据库。
+
+## 构建和运行
+
+在项目根目录执行：
+
+```powershell
+mvn verify
+```
+
+第一次运行时 Maven 会下载依赖。`verify` 会编译三个模块、运行单元测试和真实进程通信测试，并检查生成的协议文档是否同步。
+
+打开**终端一**，启动后台进程：
+
+```powershell
+.\rooot-core.cmd
+```
+
+保持终端一运行；打开**终端二**，执行：
+
+```powershell
+.\rooot.cmd ping
+.\rooot.cmd --version
+```
+
+成功时，`ping` 的输出类似：
+
+```text
+pong server=0.0.1 uptime=1234ms latency=10ms
+```
+
+在终端一按 `Ctrl+C` 停止 Core；如果 Windows 随后询问是否终止批处理任务，输入 `Y` 并回车。也可以直接使用 `java -jar`，其中路径相对于项目根目录：
+
+```powershell
+java -jar rooot-core/target/rooot-core-0.0.1.jar
+java -jar rooot-cli/target/rooot-cli-0.0.1.jar ping
+```
+
+## 配置
+
+CLI 与 Core 使用相同规则，优先级从低到高为：**内建默认值 → 用户目录中的属性文件 → 系统环境变量**。没有配置文件也可以直接运行。
+
+默认地址为 `127.0.0.1:7437`。如需修改，可参考 [config.properties.example](config.properties.example)，将它复制到用户目录下的 `.rooot/config.properties`：
+
+```properties
+host=127.0.0.1
+port=7437
+log.level=INFO
+log.file=~/.rooot/logs/core.log
+log.format=text
+```
+
+也可以设置环境变量 `ROOOT_HOST`、`ROOOT_PORT`、`ROOOT_LOG_LEVEL`、`ROOOT_LOG_FILE` 和 `ROOOT_LOG_FORMAT`。如果在两个独立终端里分别启动 Core 和 CLI，需要确保它们读到相同的地址和端口。环境变量优先于属性文件；端口必须是 1 到 65535 之间的整数。
+
+Core 默认以 `INFO` 级别、文本格式同时输出到控制台和 `~/.rooot/logs/core.log`。文件达到 10 MiB 时按 Spring Boot 的 Logback 策略滚动归档，历史保留周期为 5。`log.level` 支持 `TRACE`、`DEBUG`、`INFO`、`WARN`、`ERROR`、`OFF`；`log.format` 支持 `text` 和 `json`，后者使用 Spring Boot 内置的 Logstash JSON 格式。
+
+`log.file` 可以是绝对路径、相对当前工作目录的路径，或者以 `~/` 开头的用户目录路径。Windows 属性文件中建议使用 `/`，例如 `C:/logs/rooot-core.log`；文件路径不能为空。配置示例不包含密钥。
+
+## 协议和文档
+
+[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录 S0 支持的协议范围、请求与响应示例、错误码和由模型生成的 JSON Schema。S0 只实现当前阶段需要的 JSON-RPC 请求/响应子集。
+
+修改协议模型后，在 Windows 的项目根目录运行：
+
+```powershell
+.\scripts\generate-protocol.cmd
+mvn verify
+```
+
+前一条命令显式更新文档，后一条命令检查它是否与当前模型一致。Schema 描述数据结构；Core 仍会在运行时验证请求。
+
+## 常见问题
+
+- `core not running`：先在另一个终端启动 Core，并检查两端配置的地址、端口是否一致。
+- 端口被占用：结束占用该端口的进程，或为 Core 和 CLI 配置同一个其他端口。
+- `port 必须是 1 到 65535 之间的整数`：检查属性文件中的 `port` 和环境变量 `ROOOT_PORT`。
+- 协议文档检查失败：运行 `scripts/generate-protocol.cmd` 后重新执行 `mvn verify`。
+
+学习计划和每阶段的验收记录保存在 [`docs/coach/`](docs/coach/plan.md)。
+
+想按请求的实际运行顺序阅读代码，可以从 [S0 学习笔记](docs/s0-guide.md)开始。

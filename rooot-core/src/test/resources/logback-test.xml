@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- 测试会故意触发一次内部异常；关闭测试日志，避免把预期堆栈误认为构建失败。 -->
+    <root level="OFF"/>
+</configuration>

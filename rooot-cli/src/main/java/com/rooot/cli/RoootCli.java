@@ -42,12 +42,10 @@ public final class RoootCli {
     }
 
     public static void main(String[] args) {
-        // Windows 的 Java 可能把重定向输出按 GBK 编码，而接收方按 UTF-8 解码。
-        // 真实交互终端保留其原有编码；管道或文件输出统一使用 UTF-8。
-        PrintStream out = System.console() == null ? new PrintStream(System.out, true, StandardCharsets.UTF_8)
-                : System.out;
-        PrintStream err = System.console() == null ? new PrintStream(System.err, true, StandardCharsets.UTF_8)
-                : System.err;
+        // 明确使用 UTF-8，避免 Windows 的 GBK 默认输出与 PowerShell、管道接收方不一致。
+        // 如果使用老式 CMD 并且其代码页不是 UTF-8，可先执行 chcp 65001。
+        PrintStream out = new PrintStream(System.out, true, StandardCharsets.UTF_8);
+        PrintStream err = new PrintStream(System.err, true, StandardCharsets.UTF_8);
         System.exit(run(args, out, err));
     }
 

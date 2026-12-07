@@ -31,7 +31,7 @@ S1 中这条链路在 **CLI 进程内**运行，所以执行 `run` 不需要先�
 
 [RoootCli](../rooot-cli/src/main/java/com/rooot/cli/RoootCli.java) 识别 `run --goal`，并调用 `AgentConfigLoader` 读取模型配置。只有 `run` 需要 API Key：`ping` 和 `--version` 不会因为没配置模型而失效。
 
-Windows 下 Java 在真实终端和重定向输出时可能使用不同编码：CLI 保留交互终端原有编码，而在输出被管道或文件接收时使用 UTF-8，避免中文显示乱码。
+Windows 下 Java 默认输出编码可能与终端或管道接收方不同：CLI 统一使用 UTF-8。PowerShell 7 和支持 UTF-8 的终端可以直接使用；若老式 CMD 中仍显示乱码，可先执行 `chcp 65001` 再运行命令。
 
 [AgentRunner](../rooot-agent/src/main/java/com/rooot/agent/AgentRunner.java) 的职责相当于“组装现场”：生成本次运行的 ID，注册 `ReadFileTool`，创建事件总线和事件文件，然后启动 `AgentLoop`。它负责发布开始和结束事件；它不决定模型下一步要做什么。
 

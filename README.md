@@ -46,6 +46,8 @@ mvn verify
 
 Windows 上如果已有 Core 正在使用旧的 JAR，重新打包或执行 `clean` 可能因为文件被占用而失败；可以先在启动 Core 的终端按 `Ctrl+C`，构建后再按需启动。
 
+CLI 输出使用 UTF-8。若老式 CMD 中的中文显示乱码，可先执行 `chcp 65001`，再运行 CLI。
+
 打开**终端一**，启动后台进程：
 
 ```powershell

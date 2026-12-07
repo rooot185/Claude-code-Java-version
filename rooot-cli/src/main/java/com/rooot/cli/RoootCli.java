@@ -1,5 +1,9 @@
 package com.rooot.cli;
 
+import com.rooot.agent.AgentRunner;
+import com.rooot.agent.config.AgentConfig;
+import com.rooot.agent.config.AgentConfigLoader;
+import com.rooot.agent.llm.SpringAiLanguageModel;
 import com.rooot.common.RoootVersion;
 import com.rooot.common.config.ConfigException;
 import com.rooot.common.config.ConfigLoader;
@@ -17,6 +21,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
@@ -26,7 +31,7 @@ import tools.jackson.databind.JsonNode;
 
 /**
  * 独立的普通 Java 命令行入口，不启动 Spring 容器。
- * 它通过 TCP 与 Core 交互，不能直接调用 Core 进程中的对象。
+ * ping 通过 TCP 与 Core 交互；S1 的 run 暂时在 CLI 自己的进程里运行 Agent。
  */
 public final class RoootCli {
     private static final String REQUEST_ID = "cli-1";
@@ -54,8 +59,36 @@ public final class RoootCli {
                 return 1;
             }
         }
-        err.println("Usage: rooot ping | rooot --version");
+        if (args.length == 3 && "run".equals(args[0]) && "--goal".equals(args[1])
+                && !args[2].isBlank()) {
+            return runAgent(args[2], out, err);
+        }
+        err.println("Usage: rooot ping | rooot --version | rooot run --goal \"<目标>\"");
         return 1;
+    }
+
+    /** 只有 run 需要读取 API Key；ping 和 --version 在没有密钥时仍然可用。 */
+    private static int runAgent(String goal, PrintStream out, PrintStream err) {
+        try {
+            AgentConfig config = AgentConfigLoader.load();
+            try (SpringAiLanguageModel model = new SpringAiLanguageModel(config)) {
+                Path workingDirectory = Path.of("").toAbsolutePath().normalize();
+                AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), workingDirectory,
+                        new StdoutPrinter(out, err), err);
+                AgentRunner.Result result = runner.run(goal);
+                return "success".equals(result.status()) ? 0 : 1;
+            }
+        } catch (ConfigException e) {
+            err.println("error: " + e.getMessage());
+            return 1;
+        } catch (IOException e) {
+            err.println("error: 无法创建运行记录或访问当前工作目录");
+            return 1;
+        } catch (RuntimeException e) {
+            // 不直接打印底层客户端异常，避免把认证信息写到终端或日志。
+            err.println("error: 无法启动 Agent，请检查模型配置和运行环境");
+            return 1;
+        }
     }
 
     /** 连接、发送一行请求、读取一行响应；耗时由客户端在本地计算。 */

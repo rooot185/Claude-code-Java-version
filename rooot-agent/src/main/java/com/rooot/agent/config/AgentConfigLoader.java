@@ -1,0 +1,79 @@
+package com.rooot.agent.config;
+
+import com.rooot.common.config.ConfigException;
+import java.io.IOException;
+import java.io.Reader;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Properties;
+
+/**
+ * 只在执行 run 命令时读取模型配置，因此 ping 和 --version 不需要模型密钥。
+ * 非密钥项沿用 S0 的优先级：默认值 → 用户属性文件 → 环境变量。
+ */
+public final class AgentConfigLoader {
+    public static final String DEFAULT_MODEL = "deepseek-v4-pro";
+    public static final String DEFAULT_BASE_URL = "https://api.deepseek.com/anthropic";
+    public static final int DEFAULT_MAX_STEPS = 20;
+
+    private AgentConfigLoader() {
+    }
+
+    public static AgentConfig load() {
+        return load(Path.of(System.getProperty("user.home")), System.getenv());
+    }
+
+    /** 传入目录和环境便于测试，不需要读取或修改真实用户的配置。 */
+    public static AgentConfig load(Path userHome, Map<String, String> environment) {
+        Path path = userHome.resolve(".rooot").resolve("config.properties");
+        Properties values = new Properties();
+        if (Files.exists(path)) {
+            try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                values.load(reader);
+            } catch (IOException | IllegalArgumentException e) {
+                throw new ConfigException("无法读取用户配置文件: " + path, e);
+            }
+        }
+
+        // 用户选择将密钥放在个人配置文件中；错误提示只说缺少什么，不回显值。
+        String apiKey = values.getProperty("llm.api-key");
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new ConfigException("缺少 llm.api-key，请在用户目录的 .rooot/config.properties 中配置");
+        }
+        String model = environment.getOrDefault("ROOOT_LLM_MODEL",
+                values.getProperty("llm.model", DEFAULT_MODEL));
+        String baseUrl = environment.getOrDefault("ROOOT_LLM_BASE_URL",
+                values.getProperty("llm.base-url", DEFAULT_BASE_URL));
+        String steps = environment.getOrDefault("ROOOT_AGENT_MAX_STEPS",
+                values.getProperty("agent.max-steps", Integer.toString(DEFAULT_MAX_STEPS)));
+        if (model == null || model.isBlank()) {
+            throw new ConfigException("llm.model 不能为空");
+        }
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new ConfigException("llm.base-url 必须是有效的 HTTP 或 HTTPS 地址");
+        }
+        try {
+            URI uri = URI.create(baseUrl.trim());
+            if ((!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null || uri.getUserInfo() != null
+                    || uri.getQuery() != null || uri.getFragment() != null) {
+                throw new IllegalArgumentException("invalid base URL");
+            }
+        } catch (IllegalArgumentException e) {
+            throw new ConfigException("llm.base-url 必须是有效的 HTTP 或 HTTPS 地址", e);
+        }
+        int maxSteps;
+        try {
+            maxSteps = Integer.parseInt(steps.trim());
+            if (maxSteps <= 0) {
+                throw new NumberFormatException("not positive");
+            }
+        } catch (NumberFormatException | NullPointerException e) {
+            throw new ConfigException("agent.max-steps 必须是正整数", e);
+        }
+        return new AgentConfig(apiKey.trim(), model.trim(), baseUrl.trim(), maxSteps);
+    }
+}

@@ -15,6 +15,17 @@
             <groupId>com.rooot</groupId>
             <artifactId>rooot-common</artifactId>
         </dependency>
+        <!-- S1 在 CLI 进程中组装并启动 Agent；S2 再把运行入口接到 Core。 -->
+        <dependency>
+            <groupId>com.rooot</groupId>
+            <artifactId>rooot-agent</artifactId>
+        </dependency>
+        <!-- CLI 是普通 Java 进程；避免第三方库因为没有日志实现而输出警告。 -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-nop</artifactId>
+            <scope>runtime</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

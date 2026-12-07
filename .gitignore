@@ -10,4 +10,11 @@
 # 将来可能存放模型密钥的本地文件不应提交。
 .env
 .env.*
-!.env.example
+
+# 用户配置文件和本地示例只保留在本机，不纳入 Git。
+config.properties
+config.properties.example
+.rooot/
+
+# Agent 运行记录可能包含用户问题和模型回复。
+runs/

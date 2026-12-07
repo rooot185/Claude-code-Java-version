@@ -21,6 +21,7 @@
     <!-- common 先构建，两个可执行程序再引用同一份协议模型。 -->
     <modules>
         <module>rooot-common</module>
+        <module>rooot-agent</module>
         <module>rooot-core</module>
         <module>rooot-cli</module>
     </modules>
@@ -31,13 +32,27 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <victools.version>5.0.0</victools.version>
+        <spring-ai.version>2.0.3</spring-ai.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
+            <!-- BOM 统一 Spring AI 各模块版本，避免手工拼装彼此不兼容的依赖。 -->
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>com.rooot</groupId>
                 <artifactId>rooot-common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.rooot</groupId>
+                <artifactId>rooot-agent</artifactId>
                 <version>${project.version}</version>
             </dependency>
         </dependencies>

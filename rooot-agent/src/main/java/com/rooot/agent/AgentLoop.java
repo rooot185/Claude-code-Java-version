@@ -1,0 +1,109 @@
+package com.rooot.agent;
+
+import com.rooot.agent.event.AgentEvent;
+import com.rooot.agent.event.EventBus;
+import com.rooot.agent.llm.LanguageModel;
+import com.rooot.agent.tool.ToolInvoker;
+import com.rooot.agent.tool.ToolRegistry;
+import com.rooot.agent.tool.ToolResult;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.SystemMessage;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+
+/**
+ * Agent 的核心循环：请求模型 → 把回复加入历史 → 执行工具 → 把结果加入历史。
+ * 终端输出和事件文件不在这里处理，而是通过 EventBus 交给订阅者。
+ */
+public final class AgentLoop {
+    private static final String SYSTEM_PROMPT = "You are Rooot, a helpful coding assistant. "
+            + "Use available tools when needed to complete the user's goal. "
+            + "When the goal is complete, respond with a final answer.";
+    private final LanguageModel model;
+    private final String modelName;
+    private final ToolRegistry registry;
+    private final EventBus bus;
+    private final String runId;
+    private final int maxSteps;
+
+    public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry,
+                     EventBus bus, String runId, int maxSteps) {
+        this.model = model;
+        this.modelName = modelName;
+        this.registry = registry;
+        this.bus = bus;
+        this.runId = runId;
+        this.maxSteps = maxSteps;
+    }
+
+    public Outcome run(String goal) {
+        List<Message> history = new ArrayList<>();
+        history.add(new SystemMessage(SYSTEM_PROMPT));
+        history.add(new UserMessage(goal));
+        ToolInvoker invoker = new ToolInvoker(registry, bus, runId, Duration.ofSeconds(10));
+
+        for (int step = 1; step <= maxSteps; step++) {
+            bus.publish(AgentEvent.of("step.started", runId, Map.of("step", step)));
+            bus.publish(AgentEvent.of("llm.model_selected", runId,
+                    Map.of("model", modelName, "strategy", "static")));
+            LanguageModel.Response response;
+            try {
+                response = model.chat(List.copyOf(history), registry.definitions(),
+                        text -> bus.publish(AgentEvent.of("llm.token", runId, Map.of("token", text))));
+            } catch (Exception e) {
+                // 服务端错误可能包含请求内容或凭据，只记录稳定的失败原因。
+                if (Thread.currentThread().isInterrupted() || e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                    return new Outcome("failed", "cancelled", step);
+                }
+                return new Outcome("failed", "llm_error", step);
+            }
+            LanguageModel.Usage usage = response.usage();
+            bus.publish(AgentEvent.of("llm.usage", runId, Map.of(
+                    "input_tokens", usage.inputTokens(), "output_tokens", usage.outputTokens(),
+                    "cache_read_input_tokens", usage.cacheReadInputTokens(),
+                    "cache_creation_input_tokens", usage.cacheCreationInputTokens())));
+
+            AssistantMessage assistant = response.message();
+            // Anthropic 格式要求先记录 assistant 的 tool_use，再紧跟对应的 tool_result。
+            history.add(assistant);
+            List<AssistantMessage.ToolCall> calls = assistant.getToolCalls();
+            String reason = response.stopReason().toLowerCase(Locale.ROOT);
+            if (!calls.isEmpty() && reason.contains("tool_use")) {
+                List<ToolResponseMessage.ToolResponse> results = new ArrayList<>();
+                for (AssistantMessage.ToolCall call : calls) {
+                    try {
+                        ToolResult result = invoker.invoke(call);
+                        results.add(new ToolResponseMessage.ToolResponse(call.id(), call.name(), result.content()));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return new Outcome("failed", "cancelled", step);
+                    }
+                }
+                // 同一轮的多个工具结果需要合并到一条工具结果消息中。
+                history.add(ToolResponseMessage.builder().responses(results).build());
+            } else if (!calls.isEmpty() || reason.contains("tool_use")) {
+                return new Outcome("failed", "invalid_tool_response", step);
+            }
+
+            bus.publish(AgentEvent.of("step.finished", runId, Map.of("step", step)));
+            if (reason.contains("end_turn")) {
+                return new Outcome("success", "", step);
+            }
+            if (!reason.contains("tool_use")) {
+                // 例如 max_tokens 表示回答被截断，不能错误地宣布任务成功。
+                return new Outcome("failed", "llm_incomplete", step);
+            }
+        }
+        return new Outcome("failed", "exceeded_max_steps", maxSteps);
+    }
+
+    public record Outcome(String status, String reason, int steps) {
+    }
+}

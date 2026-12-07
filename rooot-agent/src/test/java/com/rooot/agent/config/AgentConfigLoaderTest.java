@@ -1,0 +1,49 @@
+package com.rooot.agent.config;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.rooot.common.config.ConfigException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class AgentConfigLoaderTest {
+    @TempDir
+    Path home;
+
+    @Test
+    void missingKeyIsReportedWithoutNeedingRealUserConfiguration() {
+        ConfigException error = assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home, Map.of()));
+        assertTrue(error.getMessage().contains("llm.api-key"));
+    }
+
+    @Test
+    void fileSuppliesKeyAndEnvironmentOverridesNonSecretSettings() throws Exception {
+        Path directory = Files.createDirectories(home.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "llm.api-key=test-only-key\nllm.model=file-model\nagent.max-steps=4\n", StandardCharsets.UTF_8);
+        AgentConfig config = AgentConfigLoader.load(home,
+                Map.of("ROOOT_LLM_MODEL", "selected-model", "ROOOT_AGENT_MAX_STEPS", "7"));
+        assertEquals("test-only-key", config.apiKey());
+        assertEquals("selected-model", config.model());
+        assertEquals(7, config.maxSteps());
+        assertEquals(AgentConfigLoader.DEFAULT_BASE_URL, config.baseUrl());
+        assertFalse(config.toString().contains("test-only-key"));
+    }
+
+    @Test
+    void invalidStepsAndBaseUrlHaveClearErrors() throws Exception {
+        Path directory = Files.createDirectories(home.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"), "llm.api-key=test-only-key\n", StandardCharsets.UTF_8);
+        assertTrue(assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home,
+                Map.of("ROOOT_AGENT_MAX_STEPS", "0"))).getMessage().contains("max-steps"));
+        assertTrue(assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home,
+                Map.of("ROOOT_LLM_BASE_URL", "file:///tmp"))).getMessage().contains("base-url"));
+    }
+}

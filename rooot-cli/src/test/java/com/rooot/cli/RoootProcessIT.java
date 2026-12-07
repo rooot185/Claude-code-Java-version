@@ -6,10 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.rooot.common.protocol.JsonCodec;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 import org.junit.jupiter.api.Test;
@@ -70,6 +75,64 @@ class RoootProcessIT {
         ProcessResult cli = runCli(unusedPort(), "--version");
         assertEquals(0, cli.exitCode(), cli.output());
         assertEquals("RoootClaude 0.0.1", cli.output().trim());
+    }
+
+    // 功能：没有模型密钥或缺少目标时，run 给出清楚错误；其他命令不依赖密钥。
+    @Test
+    void runReportsMissingGoalOrKey() throws Exception {
+        ProcessResult noGoal = runCli(unusedPort(), "run", "--goal");
+        assertNotEquals(0, noGoal.exitCode());
+        assertTrue(noGoal.output().contains("--goal"), noGoal.output());
+        ProcessResult noKey = runCli(unusedPort(), "run", "--goal", "hello");
+        assertNotEquals(0, noKey.exitCode());
+        assertTrue(noKey.output().contains("llm.api-key"), noKey.output());
+    }
+
+    // 功能：不启动 Core，真实 CLI 进程也能显示模型流和工具事件，并生成 JSONL。
+    // 设计：模型服务是监听本机随机端口的模拟服务，密钥和用户目录都使用测试数据。
+    @Test
+    void runUsesLocalModelAndPrintsToolProgressWithoutCore() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391", StandardCharsets.UTF_8);
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> respondToModel(exchange, requests));
+        server.start();
+        try {
+            Path configDirectory = Files.createDirectories(temporaryHome.resolve(".rooot"));
+            Files.writeString(configDirectory.resolve("config.properties"),
+                    "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
+                            + server.getAddress().getPort() + "/anthropic\n", StandardCharsets.UTF_8);
+            ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"),
+                    unusedPort(), "run", "--goal", "读取 sample.txt");
+            builder.directory(work.toFile());
+            builder.redirectErrorStream(true);
+            Process process = builder.start();
+            try {
+                if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                    fail("Agent CLI 在 30 秒内未退出");
+                }
+                String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, process.exitValue(), output);
+                assertTrue(output.contains("[tool] read_file"), output);
+                assertTrue(output.contains("7391"), output);
+                assertTrue(output.contains("[run] success"), output);
+                assertTrue(!output.contains("test-only-key"), output);
+                assertEquals(2, requests.size());
+                try (var files = Files.walk(work.resolve("runs"))) {
+                    Path events = files.filter(path -> path.getFileName().toString().equals("events.jsonl"))
+                            .findFirst().orElseThrow();
+                    List<JsonNode> lines = Files.readAllLines(events, StandardCharsets.UTF_8).stream()
+                            .map(JsonCodec::readTree).toList();
+                    assertEquals("run.started", lines.getFirst().get("type").stringValue());
+                    assertEquals("run.finished", lines.getLast().get("type").stringValue());
+                }
+            } finally {
+                stopProcess(process);
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 
     // 功能：日志的环境变量覆盖属性文件，JSON 同时输出到控制台和指定文件。
@@ -143,8 +206,8 @@ class RoootProcessIT {
         return builder;
     }
 
-    private ProcessResult runCli(int port, String command) throws Exception {
-        ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, command);
+    private ProcessResult runCli(int port, String... args) throws Exception {
+        ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, args);
         builder.redirectErrorStream(true);
         Process process = builder.start();
         try {
@@ -172,9 +235,48 @@ class RoootProcessIT {
         builder.environment().remove("ROOOT_LOG_LEVEL");
         builder.environment().remove("ROOOT_LOG_FILE");
         builder.environment().remove("ROOOT_LOG_FORMAT");
+        builder.environment().remove("ROOOT_LLM_MODEL");
+        builder.environment().remove("ROOOT_LLM_BASE_URL");
+        builder.environment().remove("ROOOT_AGENT_MAX_STEPS");
         builder.environment().put("ROOOT_HOST", "127.0.0.1");
         builder.environment().put("ROOOT_PORT", Integer.toString(port));
         return builder;
+    }
+
+    private void respondToModel(HttpExchange exchange, List<JsonNode> requests) throws IOException {
+        requests.add(JsonCodec.readTree(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+        String response = mockStream(requests.size() == 1);
+        byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (var output = exchange.getResponseBody()) {
+            output.write(bytes);
+        }
+    }
+
+    private String mockStream(boolean toolCall) {
+        String start = event("message_start", Map.of("type", "message_start", "message", Map.of(
+                "id", "msg-test", "type", "message", "role", "assistant", "content", List.of(),
+                "model", "deepseek-v4-pro", "usage", Map.of("input_tokens", 10, "output_tokens", 0))));
+        String block = toolCall
+                ? event("content_block_start", Map.of("type", "content_block_start", "index", 0,
+                        "content_block", Map.of("type", "tool_use", "id", "call-1", "name", "read_file",
+                                "input", Map.of())))
+                        + event("content_block_delta", Map.of("type", "content_block_delta", "index", 0,
+                                "delta", Map.of("type", "input_json_delta", "partial_json",
+                                        "{\"path\":\"sample.txt\"}")))
+                : event("content_block_start", Map.of("type", "content_block_start", "index", 0,
+                        "content_block", Map.of("type", "text", "text", "")))
+                        + event("content_block_delta", Map.of("type", "content_block_delta", "index", 0,
+                                "delta", Map.of("type", "text_delta", "text", "答案：7391")));
+        return start + block + event("content_block_stop", Map.of("type", "content_block_stop", "index", 0))
+                + event("message_delta", Map.of("type", "message_delta", "delta", Map.of("stop_reason",
+                        toolCall ? "tool_use" : "end_turn"), "usage", Map.of("output_tokens", 5)))
+                + event("message_stop", Map.of("type", "message_stop"));
+    }
+
+    private String event(String type, Map<String, Object> fields) {
+        return "event: " + type + "\ndata: " + JsonCodec.write(fields) + "\n\n";
     }
 
     private void waitUntilListening(Process core, int port, Path log) throws Exception {

@@ -1,8 +1,8 @@
 # RoootClaude
 
-RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S0：项目骨架与进程间通信**。
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S1：Agent 第一次运行**。
 
-S0 已经把 CLI 和 Core 分成两个进程，但还不会调用大模型、执行工具或订阅事件。这些能力会按后续阶段逐步加入。
+S0 已把 CLI 和 Core 分成两个进程。S1 在 CLI 进程中新增 Agent 循环、模型调用、文件读取工具和事件记录；S2 再把 Agent 执行迁移到 Core 进程。
 
 ## 从一次 ping 看架构
 
@@ -19,6 +19,7 @@ rooot-cli 解析响应并展示 pong、服务版本、运行时长和往返耗�
 | 模块 | 职责 | 关键位置 |
 | --- | --- | --- |
 | `rooot-common` | CLI 和 Core 共用的配置、协议模型、JSON 编解码 | `ConfigLoader`、`JsonCodec`、协议 records |
+| `rooot-agent` | Agent 循环、DeepSeek 接入、工具和事件 | `AgentRunner`、`AgentLoop`、`ReadFileTool` |
 | `rooot-core` | 后台进程，负责接受 TCP 连接和处理请求 | `RoootCoreApplication`、`SocketServer`、`RpcDispatcher` |
 | `rooot-cli` | 用户输入命令的独立客户端 | `RoootCli` |
 
@@ -31,7 +32,7 @@ CLI 的可执行 JAR 复用了 Spring Boot 的 Maven 打包插件来携带依赖
 - JDK 21。
 - Maven 3.9.9，或其他与 Spring Boot 4.1.3 兼容的 Maven 版本。
 - Windows 可直接使用下面的 `.cmd` 启动脚本；其他系统可以运行对应的 `java -jar` 命令。
-- S0 不需要大模型账号、API 密钥或数据库。
+- `ping` 和 `--version` 不需要模型密钥；运行 Agent 需要 DeepSeek API Key 及可用额度。
 
 ## 构建和运行
 
@@ -41,7 +42,9 @@ CLI 的可执行 JAR 复用了 Spring Boot 的 Maven 打包插件来携带依赖
 mvn verify
 ```
 
-第一次运行时 Maven 会下载依赖。`verify` 会编译三个模块、运行单元测试和真实进程通信测试，并检查生成的协议文档是否同步。
+第一次运行时 Maven 会下载依赖。`verify` 会编译四个模块、运行单元测试和真实进程通信测试，并检查生成的协议文档是否同步。自动化测试使用模拟模型，不调用付费 API。
+
+Windows 上如果已有 Core 正在使用旧的 JAR，重新打包或执行 `clean` 可能因为文件被占用而失败；可以先在启动 Core 的终端按 `Ctrl+C`，构建后再按需启动。
 
 打开**终端一**，启动后台进程：
 
@@ -62,6 +65,14 @@ mvn verify
 pong server=0.0.1 uptime=1234ms latency=10ms
 ```
 
+配置模型密钥后，可在项目根目录执行一次 Agent 任务；S1 的 `run` 不要求 Core 已启动：
+
+```powershell
+.\rooot.cmd run --goal "请读取 README.md 并用三句话介绍这个项目"
+```
+
+终端显示模型文本和工具调用，运行记录写入当前工作目录下的 `runs/<run_id>/events.jsonl`。文件读取只接受相对于当前工作目录的路径；读取到的内容会发送给 DeepSeek。改变当前目录后，可以通过启动脚本的绝对路径运行其他项目，例如 `& 'E:\path\to\RoootClaude\rooot.cmd' run --goal "..."`。
+
 在终端一按 `Ctrl+C` 停止 Core；如果 Windows 随后询问是否终止批处理任务，输入 `Y` 并回车。也可以直接使用 `java -jar`，其中路径相对于项目根目录：
 
 ```powershell
@@ -71,9 +82,9 @@ java -jar rooot-cli/target/rooot-cli-0.0.1.jar ping
 
 ## 配置
 
-CLI 与 Core 使用相同规则，优先级从低到高为：**内建默认值 → 用户目录中的属性文件 → 系统环境变量**。没有配置文件也可以直接运行。
+CLI 与 Core 的非密钥配置使用相同规则，优先级从低到高为：**内建默认值 → 用户目录中的属性文件 → 系统环境变量**。没有配置文件时仍可运行 Core、`ping` 和 `--version`；`run` 需要用户配置模型密钥。
 
-默认地址为 `127.0.0.1:7437`。如需修改，可参考 [config.properties.example](config.properties.example)，将它复制到用户目录下的 `.rooot/config.properties`：
+默认地址为 `127.0.0.1:7437`。如需配置，请由你自己在用户目录下创建或编辑 `.rooot/config.properties`。已有配置可保留，再按需添加：
 
 ```properties
 host=127.0.0.1
@@ -81,13 +92,29 @@ port=7437
 log.level=INFO
 log.file=~/.rooot/logs/core.log
 log.format=text
+# 以下值由你自己在本机填写，不要把真实密钥放进项目文件。
+llm.api-key=<你的 DeepSeek API Key>
+llm.model=deepseek-v4-pro
+agent.max-steps=20
 ```
+
+Windows PowerShell 中可以先执行以下命令打开配置文件；若文件不存在，按记事本提示创建：
+
+```powershell
+$roootConfigDir = Join-Path $env:USERPROFILE '.rooot'
+New-Item -ItemType Directory -Force -Path $roootConfigDir | Out-Null
+notepad (Join-Path $roootConfigDir 'config.properties')
+```
+
+API Key 请在本机填入 `llm.api-key`，不要发送到聊天中。该文件以明文保存在你的用户目录；本地配置文件与运行记录已列入 Git 忽略规则。项目没有受 Git 跟踪的配置示例文件，以上片段仅用于说明写法。
 
 也可以设置环境变量 `ROOOT_HOST`、`ROOOT_PORT`、`ROOOT_LOG_LEVEL`、`ROOOT_LOG_FILE` 和 `ROOOT_LOG_FORMAT`。如果在两个独立终端里分别启动 Core 和 CLI，需要确保它们读到相同的地址和端口。环境变量优先于属性文件；端口必须是 1 到 65535 之间的整数。
 
 Core 默认以 `INFO` 级别、文本格式同时输出到控制台和 `~/.rooot/logs/core.log`。文件达到 10 MiB 时按 Spring Boot 的 Logback 策略滚动归档，历史保留周期为 5。`log.level` 支持 `TRACE`、`DEBUG`、`INFO`、`WARN`、`ERROR`、`OFF`；`log.format` 支持 `text` 和 `json`，后者使用 Spring Boot 内置的 Logstash JSON 格式。
 
 `log.file` 可以是绝对路径、相对当前工作目录的路径，或者以 `~/` 开头的用户目录路径。Windows 属性文件中建议使用 `/`，例如 `C:/logs/rooot-core.log`；文件路径不能为空。配置示例不包含密钥。
+
+模型相关的非密钥配置也可用 `ROOOT_LLM_MODEL`、`ROOOT_LLM_BASE_URL`、`ROOOT_AGENT_MAX_STEPS` 覆盖；默认接口地址为 `https://api.deepseek.com/anthropic`。密钥按你的选择从用户配置文件读取。
 
 ## 协议和文档
 
@@ -112,3 +139,5 @@ mvn verify
 学习计划和每阶段的验收记录保存在 [`docs/coach/`](docs/coach/plan.md)。
 
 想按请求的实际运行顺序阅读代码，可以从 [S0 学习笔记](docs/s0-guide.md)开始。
+
+S1 的执行流程、工具边界和测试方式见 [S1 学习笔记](docs/s1-guide.md)。

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.rooot</groupId>
+        <artifactId>rooot-parent</artifactId>
+        <version>0.0.1</version>
+    </parent>
+    <artifactId>rooot-agent</artifactId>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.rooot</groupId>
+            <artifactId>rooot-common</artifactId>
+        </dependency>
+        <!-- 只使用 Spring AI 的模型接口；Agent 循环和工具调度仍由我们自己编写。 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-anthropic</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- 单元测试不输出第三方框架的无日志实现提示。 -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-nop</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

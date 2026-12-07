@@ -46,4 +46,12 @@ class AgentConfigLoaderTest {
         assertTrue(assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home,
                 Map.of("ROOOT_LLM_BASE_URL", "file:///tmp"))).getMessage().contains("base-url"));
     }
+
+    @Test
+    void utf8BomFromWindowsEditorDoesNotBecomePartOfTheKeyName() throws Exception {
+        Path directory = Files.createDirectories(home.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"), "\uFEFFllm.api-key=test-only-key\n",
+                StandardCharsets.UTF_8);
+        assertEquals("test-only-key", AgentConfigLoader.load(home, Map.of()).apiKey());
+    }
 }

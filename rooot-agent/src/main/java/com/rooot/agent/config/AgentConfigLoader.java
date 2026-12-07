@@ -2,7 +2,7 @@ package com.rooot.agent.config;
 
 import com.rooot.common.config.ConfigException;
 import java.io.IOException;
-import java.io.Reader;
+import java.io.BufferedReader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -31,7 +31,12 @@ public final class AgentConfigLoader {
         Path path = userHome.resolve(".rooot").resolve("config.properties");
         Properties values = new Properties();
         if (Files.exists(path)) {
-            try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                // 某些 Windows 编辑器会在 UTF-8 文件开头写入 BOM；它不属于属性名。
+                reader.mark(1);
+                if (reader.read() != '\uFEFF') {
+                    reader.reset();
+                }
                 values.load(reader);
             } catch (IOException | IllegalArgumentException e) {
                 throw new ConfigException("无法读取用户配置文件: " + path, e);

@@ -85,7 +85,7 @@ class RoootProcessIT {
         assertTrue(noGoal.output().contains("--goal"), noGoal.output());
         ProcessResult noKey = runCli(unusedPort(), "run", "--goal", "hello");
         assertNotEquals(0, noKey.exitCode());
-        assertTrue(noKey.output().contains("llm.api-key"), noKey.output());
+        assertTrue(noKey.output().contains("缺少 llm.api-key"), noKey.output());
     }
 
     // 功能：不启动 Core，真实 CLI 进程也能显示模型流和工具事件，并生成 JSONL。
@@ -115,7 +115,7 @@ class RoootProcessIT {
                 String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
                 assertEquals(0, process.exitValue(), output);
                 assertTrue(output.contains("[tool] read_file"), output);
-                assertTrue(output.contains("7391"), output);
+                assertTrue(output.contains("答案：7391"), output);
                 assertTrue(output.contains("[run] success"), output);
                 assertTrue(!output.contains("test-only-key"), output);
                 assertEquals(2, requests.size());

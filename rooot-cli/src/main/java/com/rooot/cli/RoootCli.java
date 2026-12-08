@@ -1,15 +1,12 @@
 package com.rooot.cli;
 
-import com.rooot.agent.AgentRunner;
-import com.rooot.agent.config.AgentConfig;
-import com.rooot.agent.config.AgentConfigLoader;
-import com.rooot.agent.llm.SpringAiLanguageModel;
 import com.rooot.common.RoootVersion;
 import com.rooot.common.config.ConfigException;
 import com.rooot.common.config.ConfigLoader;
 import com.rooot.common.config.RoootConfig;
 import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.protocol.JsonRpcRequest;
+import com.rooot.common.transport.SocketClient;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -25,13 +22,17 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 
 /**
  * 独立的普通 Java 命令行入口，不启动 Spring 容器。
- * ping 通过 TCP 与 Core 交互；S1 的 run 暂时在 CLI 自己的进程里运行 Agent。
+ * ping 和 run 通过 TCP 与 Core 交互；CLI 不使用模型密钥，也不通过 IPC 传递它。
  */
 public final class RoootCli {
     private static final String REQUEST_ID = "cli-1";
@@ -63,34 +64,81 @@ public final class RoootCli {
                 return 1;
             }
         }
+        if (args.length == 2 && "core".equals(args[0])) {
+            try {
+                return new CoreProcessManager(ConfigLoader.load(), out, err).execute(args[1]);
+            } catch (ConfigException e) {
+                err.println("error: " + e.getMessage());
+                return 1;
+            }
+        }
         if (args.length == 3 && "run".equals(args[0]) && "--goal".equals(args[1])
                 && !args[2].isBlank()) {
             return runAgent(args[2], out, err);
         }
-        err.println("Usage: rooot ping | rooot --version | rooot run --goal \"<目标>\"");
+        err.println("Usage: rooot ping | rooot --version | rooot core start|status|stop | rooot run --goal \"<目标>\"");
         return 1;
     }
 
-    /** 只有 run 需要读取 API Key；ping 和 --version 在没有密钥时仍然可用。 */
+    /** 先订阅再发起运行，防止 run.started 早于 CLI 建立监听而丢失。 */
     private static int runAgent(String goal, PrintStream out, PrintStream err) {
         try {
-            AgentConfig config = AgentConfigLoader.load();
-            try (SpringAiLanguageModel model = new SpringAiLanguageModel(config)) {
-                Path workingDirectory = Path.of("").toAbsolutePath().normalize();
-                AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), workingDirectory,
-                        new StdoutPrinter(out, err), err);
-                AgentRunner.Result result = runner.run(goal);
-                return "success".equals(result.status()) ? 0 : 1;
+            RoootConfig config = ConfigLoader.load();
+            try (SocketClient client = SocketClient.connect(config.host(), config.port())) {
+                BlockingQueue<JsonNode> events = new ArrayBlockingQueue<>(16384);
+                AtomicBoolean overflow = new AtomicBoolean();
+                client.onEvent(event -> {
+                    if (!events.offer(event)) {
+                        overflow.set(true);
+                        client.close();
+                    }
+                });
+                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "log.*"),
+                        "scope", "global"));
+                String workspace = Path.of("").toAbsolutePath().normalize().toString();
+                JsonNode result = client.call("agent.run", Map.of("goal", goal, "workspace", workspace));
+                JsonNode id = result.get("run_id");
+                if (id == null || !id.isString() || id.stringValue().isBlank()) {
+                    throw new IOException("Core 未返回有效运行 ID");
+                }
+                String runId = id.stringValue();
+                StdoutPrinter printer = new StdoutPrinter(out, err);
+                while (true) {
+                    // 命令响应到达之前产生的事件已经放进队列，因此不会丢失。
+                    JsonNode event = events.poll(250, TimeUnit.MILLISECONDS);
+                    if (event == null) {
+                        if (client.disconnected().isDone()) {
+                            throw new IOException(overflow.get() ? "事件太多，客户端无法及时处理" : "Core 连接已断开");
+                        }
+                        continue;
+                    }
+                    if (!runId.equals(StdoutPrinter.text(event, "run_id"))) {
+                        continue;
+                    }
+                    printer.accept(event);
+                    if ("run.finished".equals(StdoutPrinter.text(event, "type"))) {
+                        return "success".equals(StdoutPrinter.text(event, "status")) ? 0 : 1;
+                    }
+                }
             }
         } catch (ConfigException e) {
             err.println("error: " + e.getMessage());
             return 1;
+        } catch (SocketClient.RemoteRpcException e) {
+            err.println("error: " + e.getMessage());
+            return 1;
+        } catch (ConnectException e) {
+            err.println("error: core not running");
+            return 1;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            err.println("error: 运行被中断");
+            return 1;
         } catch (IOException e) {
-            err.println("error: 无法创建运行记录或访问当前工作目录");
+            err.println("error: " + e.getMessage());
             return 1;
         } catch (RuntimeException e) {
-            // 不直接打印底层客户端异常，避免把认证信息写到终端或日志。
-            err.println("error: 无法启动 Agent，请检查模型配置和运行环境");
+            err.println("error: 无法与 Core 完成运行");
             return 1;
         }
     }

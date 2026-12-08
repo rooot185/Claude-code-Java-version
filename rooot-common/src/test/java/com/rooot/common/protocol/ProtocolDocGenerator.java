@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import tools.jackson.databind.JsonNode;
 
@@ -39,31 +40,48 @@ public final class ProtocolDocGenerator {
                 Map.of("client", "rooot-cli/" + com.rooot.common.RoootVersion.VERSION));
         JsonRpcSuccess<PongResult> response = JsonRpcSuccess.of("u-1",
                 new PongResult(com.rooot.common.RoootVersion.VERSION, 12, "2026-01-01T00:00:00Z"));
+        // Map.of 的遍历顺序可能随 JVM 进程变化；文档示例必须使用固定顺序。
+        Map<String, Object> exampleEvent = new LinkedHashMap<>();
+        exampleEvent.put("type", "run.started");
+        exampleEvent.put("run_id", "20261208-120000-abcdef01");
 
         StringBuilder doc = new StringBuilder();
-        doc.append("# Rooot 线路协议（S0）\n\n")
+        doc.append("# Rooot 线路协议（S2）\n\n")
                 .append("> 此文件由协议模型和生成器生成，请运行生成命令更新。\n\n")
                 .append("## 传输与范围\n\n")
                 .append("- TCP 默认监听 `127.0.0.1:7437`，使用 UTF-8。\n")
                 .append("- 每条 JSON 消息以换行符结束；单条请求最多 1 MiB。\n")
-                .append("- S0 仅支持单个请求/响应、字符串 ID 和按名称组织的参数；")
-                .append("批量请求与通知不在本阶段范围。\n\n")
+                .append("- 命令使用 JSON-RPC 请求/响应，支持字符串 ID 和按名称组织的参数；")
+                .append("批量请求与 JSON-RPC 通知不在本阶段范围。\n")
+                .append("- 事件以 `{\"kind\":\"event\",\"event\":{...}}` 推送；事件信封不是 JSON-RPC 通知。\n")
+                .append("- 同一连接可能交错收到响应和事件，客户端应按 ID 分发响应。\n\n")
                 .append("## 请求示例\n\n```json\n")
                 .append(JsonCodec.write(request))
                 .append("\n```\n\n## 成功响应示例\n\n```json\n")
                 .append(JsonCodec.write(response))
-                .append("\n```\n\n## 错误码\n\n")
+                .append("\n```\n\n## 事件推送示例\n\n```json\n")
+                .append(JsonCodec.write(EventPushEnvelope.of(exampleEvent)))
+                .append("\n```\n\n## S2 命令\n\n")
+                .append("- `agent.run` 参数为 `goal` 和客户端绝对工作目录 `workspace`，返回 `run_id`；同一时刻只运行一个任务。\n")
+                .append("- `event.subscribe` 使用 `topics`（支持 `*`、`?`）和 `scope`（`global` 或 `run:<run_id>`）筛选事件。\n")
+                .append("- 指定 `replay_from_run` 时还需提供原项目 `workspace`；从文件开头回放后继续实时订阅。\n")
+                .append("- 历史回放与实时订阅的切换在连接正常、事件已落盘时不会遗漏；断线后从头回放可能重复。\n")
+                .append("\n## 错误码\n\n")
                 .append("| 错误码 | 含义 |\n| --- | --- |\n")
                 .append("| -32700 | JSON 解析失败 |\n")
                 .append("| -32600 | 请求信封无效或消息超出上限 |\n")
                 .append("| -32601 | 方法不存在 |\n")
                 .append("| -32602 | 方法参数无效 |\n")
-                .append("| -32603 | 处理函数内部错误 |\n\n")
+                .append("| -32603 | 处理函数内部错误 |\n")
+                .append("| -32001 | 已有任务正在运行 |\n")
+                .append("| -32002 | 模型配置无效或缺少密钥 |\n")
+                .append("| -32003 | 运行记录或 Core 状态错误 |\n\n")
                 .append("## 协议模型及 JSON Schema\n\n")
                 .append("Schema 描述数据结构；运行时仍会独立验证输入。\n\n");
 
         for (Class<?> type : List.of(JsonRpcRequest.class, PingCommand.class,
-                PongResult.class, CoreStartedEvent.class)) {
+                PongResult.class, CoreStartedEvent.class, AgentRunCommand.class, AgentRunResult.class,
+                EventSubscribeCommand.class, EventSubscribeResult.class, EventPushEnvelope.class)) {
             doc.append("### ").append(type.getSimpleName()).append("\n\n```json\n")
                     // JSON pretty printer 会跟随操作系统换行，统一为 LF 才能跨平台比较。
                     .append(schemaFor(type).toPrettyString().replace("\r\n", "\n"))

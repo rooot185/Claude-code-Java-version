@@ -14,10 +14,16 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
@@ -31,6 +37,7 @@ public final class SocketServer implements SmartLifecycle {
     private final String host;
     private final int port;
     private final RpcDispatcher dispatcher;
+    private final Consumer<RpcDispatcher.Connection> onDisconnect;
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
 
     private volatile boolean running;
@@ -38,9 +45,15 @@ public final class SocketServer implements SmartLifecycle {
     private ExecutorService workers;
 
     public SocketServer(String host, int port, RpcDispatcher dispatcher) {
+        this(host, port, dispatcher, ignored -> { });
+    }
+
+    public SocketServer(String host, int port, RpcDispatcher dispatcher,
+                        Consumer<RpcDispatcher.Connection> onDisconnect) {
         this.host = host;
         this.port = port;
         this.dispatcher = dispatcher;
+        this.onDisconnect = onDisconnect;
     }
 
     /** Spring 容器启动时绑定端口，端口被占用时让启动明确失败。 */
@@ -102,38 +115,115 @@ public final class SocketServer implements SmartLifecycle {
     }
 
     private void handleClient(Socket client) {
+        ClientConnection connection = null;
         try (client;
-             BufferedInputStream input = new BufferedInputStream(client.getInputStream());
-             BufferedWriter output = new BufferedWriter(
-                     new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8))) {
+             BufferedInputStream input = new BufferedInputStream(client.getInputStream())) {
+            connection = new ClientConnection(client);
             NdjsonFrameReader reader = new NdjsonFrameReader(input);
             while (running && !client.isClosed()) {
                 String frame;
                 try {
                     frame = reader.readFrame();
                 } catch (NdjsonFrameReader.FrameTooLargeException e) {
-                    writeLine(output, JsonCodec.write(JsonRpcFailure.of(
+                    // 读循环即将退出，因此等错误行真正写出后再关闭连接。
+                    connection.sendAndWait(JsonCodec.write(JsonRpcFailure.of(
                             null, RpcCodes.INVALID_REQUEST, "Request too large")));
                     return;
                 }
                 if (frame == null) {
                     return;
                 }
-                writeLine(output, dispatcher.dispatch(frame));
+                connection.send(dispatcher.dispatch(frame, connection));
             }
         } catch (IOException e) {
             if (running) {
                 LOGGER.debug("客户端连接结束: {}", e.getMessage());
             }
         } finally {
+            if (connection != null) {
+                onDisconnect.accept(connection);
+                connection.close();
+            }
             clients.remove(client);
         }
     }
 
-    private void writeLine(BufferedWriter output, String json) throws IOException {
-        output.write(json);
-        output.write('\n');
-        output.flush();
+    /**
+     * 一个连接只有一个写线程。RPC 响应与事件都排进同一队列，避免两个线程把 JSON 行写乱。
+     * 队列有上限：客户端长期不读取时断开它，不能让整个 Agent 一直等待慢客户端。
+     */
+    private static final class ClientConnection implements RpcDispatcher.Connection {
+        private static final int MAX_QUEUED_LINES = 16384;
+        private final Socket socket;
+        private final BufferedWriter output;
+        private final BlockingQueue<Frame> frames = new ArrayBlockingQueue<>(MAX_QUEUED_LINES);
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final Thread writer;
+
+        private ClientConnection(Socket socket) throws IOException {
+            this.socket = socket;
+            this.output = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+            this.writer = Thread.ofVirtual().name("rooot-ipc-writer").unstarted(this::writeLoop);
+            this.writer.start();
+        }
+
+        @Override
+        public boolean send(String json) {
+            return enqueue(new Frame(json, null));
+        }
+
+        private void sendAndWait(String json) {
+            CompletableFuture<Void> sent = new CompletableFuture<>();
+            if (enqueue(new Frame(json, sent))) {
+                try {
+                    sent.get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // 对方已断开或不读取时，不让清理过程永久等待。
+                }
+            }
+        }
+
+        private boolean enqueue(Frame frame) {
+            if (closed.get() || !frames.offer(frame)) {
+                close();
+                return false;
+            }
+            return true;
+        }
+
+        private void writeLoop() {
+            try {
+                while (!closed.get()) {
+                    Frame frame = frames.take();
+                    output.write(frame.json());
+                    output.write('\n');
+                    output.flush();
+                    if (frame.sent() != null) {
+                        frame.sent().complete(null);
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {
+                // 对方断开是正常情况，关闭 socket 会唤醒读取线程并清理订阅。
+            } finally {
+                close();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // socket 可能已由另一线程关闭。
+                }
+                writer.interrupt();
+            }
+        }
+
+        private record Frame(String json, CompletableFuture<Void> sent) { }
     }
 
     /**

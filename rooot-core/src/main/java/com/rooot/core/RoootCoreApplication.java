@@ -6,6 +6,8 @@ import com.rooot.common.config.ConfigLoader;
 import com.rooot.common.config.RoootConfig;
 import com.rooot.common.protocol.PongResult;
 import com.rooot.core.logging.CoreLoggingListener;
+import com.rooot.core.agent.AgentService;
+import com.rooot.core.events.EventHub;
 import com.rooot.core.rpc.InvalidParamsException;
 import com.rooot.core.rpc.RpcDispatcher;
 import com.rooot.core.transport.SocketServer;
@@ -63,9 +65,21 @@ public class RoootCoreApplication {
         return dispatcher;
     }
 
+    @Bean
+    EventHub eventHub() {
+        return new EventHub();
+    }
+
+    @Bean(destroyMethod = "close")
+    AgentService agentService(EventHub hub) {
+        return new AgentService(hub);
+    }
+
     /** Spring 启动和关闭时，会分别调用 SocketServer 的生命周期方法。 */
     @Bean
-    SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher) {
-        return new SocketServer(config.host(), config.port(), dispatcher);
+    SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher, EventHub hub, AgentService agent) {
+        dispatcher.register("agent.run", agent::start);
+        dispatcher.registerConnected("event.subscribe", hub::subscribe);
+        return new SocketServer(config.host(), config.port(), dispatcher, hub::unsubscribe);
     }
 }

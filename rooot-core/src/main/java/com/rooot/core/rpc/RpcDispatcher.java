@@ -17,20 +17,39 @@ import tools.jackson.databind.JsonNode;
  */
 public final class RpcDispatcher {
     private static final Logger LOGGER = LoggerFactory.getLogger(RpcDispatcher.class);
-    private final Map<String, Handler> handlers = new ConcurrentHashMap<>();
+    private final Map<String, ConnectedHandler> handlers = new ConcurrentHashMap<>();
 
     @FunctionalInterface
     public interface Handler {
         Object handle(JsonNode params);
     }
 
+    /** 连接只暴露“发送一整行消息”，不让业务代码直接操作 socket。 */
+    public interface Connection {
+        boolean send(String json);
+        void close();
+    }
+
+    @FunctionalInterface
+    public interface ConnectedHandler {
+        Object handle(JsonNode params, Connection connection);
+    }
+
     /** 显式注册路由，使网络传输代码不必知道具体的业务方法。 */
     public void register(String method, Handler handler) {
+        handlers.put(method, (params, connection) -> handler.handle(params));
+    }
+
+    public void registerConnected(String method, ConnectedHandler handler) {
         handlers.put(method, handler);
     }
 
     /** 按 JSON 语法、请求信封、方法路由、业务参数四层依次处理。 */
     public String dispatch(String line) {
+        return dispatch(line, null);
+    }
+
+    public String dispatch(String line, Connection connection) {
         if (line.isBlank()) {
             return failure(null, RpcCodes.PARSE_ERROR, "Parse error");
         }
@@ -56,17 +75,19 @@ public final class RpcDispatcher {
 
         String id = idNode.stringValue();
         String method = methodNode.stringValue();
-        Handler handler = handlers.get(method);
+        ConnectedHandler handler = handlers.get(method);
         if (handler == null) {
             return failure(id, RpcCodes.METHOD_NOT_FOUND, "Method not found");
         }
 
         JsonNode params = root.get("params");
         try {
-            Object result = handler.handle(params);
+            Object result = handler.handle(params, connection);
             return JsonCodec.write(JsonRpcSuccess.of(id, result));
         } catch (InvalidParamsException e) {
             return failure(id, RpcCodes.INVALID_PARAMS, "Invalid params");
+        } catch (RpcException e) {
+            return failure(id, e.code(), e.getMessage());
         } catch (Exception e) {
             // 详细堆栈留在 Core 日志中；客户端只得到稳定的错误码和简短消息。
             LOGGER.error("RPC method {} failed", method, e);

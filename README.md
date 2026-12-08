@@ -1,8 +1,8 @@
 # RoootClaude
 
-RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S1：Agent 第一次运行**。
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S2：通过进程间通信提供事件**。
 
-S0 已把 CLI 和 Core 分成两个进程。S1 在 CLI 进程中新增 Agent 循环、模型调用、文件读取工具和事件记录；S2 再把 Agent 执行迁移到 Core 进程。
+S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史。
 
 ## 从一次 ping 看架构
 
@@ -18,10 +18,11 @@ rooot-cli 解析响应并展示 pong、服务版本、运行时长和往返耗�
 
 | 模块 | 职责 | 关键位置 |
 | --- | --- | --- |
-| `rooot-common` | CLI 和 Core 共用的配置、协议模型、JSON 编解码 | `ConfigLoader`、`JsonCodec`、协议 records |
+| `rooot-common` | 共用的配置、协议模型、JSON 编解码和 Socket 客户端 | `ConfigLoader`、`JsonCodec`、`SocketClient` |
 | `rooot-agent` | Agent 循环、DeepSeek 接入、工具和事件 | `AgentRunner`、`AgentLoop`、`ReadFileTool` |
-| `rooot-core` | 后台进程，负责接受 TCP 连接和处理请求 | `RoootCoreApplication`、`SocketServer`、`RpcDispatcher` |
+| `rooot-core` | 后台进程，负责运行 Agent、处理请求、广播与回放事件 | `AgentService`、`SocketServer`、`EventHub` |
 | `rooot-cli` | 用户输入命令的独立客户端 | `RoootCli` |
+| `rooot-tui` | 观察事件的独立终端界面 | `RoootTui`、`TuiState` |
 
 Core 的一个普通线程负责等待新连接，客户端连接由 Java 21 的虚拟线程处理。普通线程保证后台进程可以持续运行；虚拟线程让每个连接可以按顺序读写，同时不阻塞其他连接。
 
@@ -42,19 +43,20 @@ CLI 的可执行 JAR 复用了 Spring Boot 的 Maven 打包插件来携带依赖
 mvn verify
 ```
 
-第一次运行时 Maven 会下载依赖。`verify` 会编译四个模块、运行单元测试和真实进程通信测试，并检查生成的协议文档是否同步。自动化测试使用模拟模型，不调用付费 API。
+第一次运行时 Maven 会下载依赖。`verify` 会编译五个模块、运行单元测试和真实进程通信测试，并检查生成的协议文档是否同步。自动化测试使用模拟模型，不调用付费 API。
 
 Windows 上如果已有 Core 正在使用旧的 JAR，重新打包或执行 `clean` 可能因为文件被占用而失败；可以先在启动 Core 的终端按 `Ctrl+C`，构建后再按需启动。
 
 CLI 输出使用 UTF-8。若老式 CMD 中的中文显示乱码，可先执行 `chcp 65001`，再运行 CLI。
 
-打开**终端一**，启动后台进程：
+在项目根目录启动后台进程并查看状态：
 
 ```powershell
-.\rooot-core.cmd
+.\rooot.cmd core start
+.\rooot.cmd core status
 ```
 
-保持终端一运行；打开**终端二**，执行：
+然后执行：
 
 ```powershell
 .\rooot.cmd ping
@@ -67,7 +69,13 @@ CLI 输出使用 UTF-8。若老式 CMD 中的中文显示乱码，可先执行 `
 pong server=0.0.1 uptime=1234ms latency=10ms
 ```
 
-配置模型密钥后，可在项目根目录执行一次 Agent 任务；S1 的 `run` 不要求 Core 已启动：
+配置模型密钥后，可以在另一个终端打开事件界面：
+
+```powershell
+.\rooot-tui.cmd
+```
+
+再发起一次 Agent 任务。S2 的 `run` 需要 Core 已启动：
 
 ```powershell
 .\rooot.cmd run --goal "请读取 README.md 并用三句话介绍这个项目"
@@ -75,11 +83,26 @@ pong server=0.0.1 uptime=1234ms latency=10ms
 
 终端显示模型文本和工具调用，运行记录写入当前工作目录下的 `runs/<run_id>/events.jsonl`。文件读取只接受相对于当前工作目录的路径；读取到的内容会发送给 DeepSeek。改变当前目录后，可以通过启动脚本的绝对路径运行其他项目，例如 `& 'E:\path\to\RoootClaude\rooot.cmd' run --goal "..."`。
 
-在终端一按 `Ctrl+C` 停止 Core；如果 Windows 随后询问是否终止批处理任务，输入 `Y` 并回车。也可以直接使用 `java -jar`，其中路径相对于项目根目录：
+TUI 中可使用方向键或 PageUp/PageDown 滚动，按 `q` 退出。CLI 输出的 `[run]` 后面是运行 ID；要回放其他项目中的记录，可执行：
+
+```powershell
+.\rooot-tui.cmd --replay '<run_id>' --workspace 'E:\path\to\your-project'
+```
+
+不指定 `--workspace` 时，回放从启动 TUI 的当前目录查找。断线后从头回放可能再次显示之前看过的事件。`.cmd` 会在正常退出时恢复原控制台代码页；也可以在 UTF-8 的交互终端直接使用 JAR。
+
+由 `core start` 启动的后台进程可用下面的命令停止：
+
+```powershell
+.\rooot.cmd core stop
+```
+
+也可手动运行 Core，在启动它的终端按 `Ctrl+C` 停止：
 
 ```powershell
 java -jar rooot-core/target/rooot-core-0.0.1.jar
 java -jar rooot-cli/target/rooot-cli-0.0.1.jar ping
+java -jar rooot-tui/target/rooot-tui-0.0.1.jar
 ```
 
 ## 配置
@@ -116,11 +139,11 @@ Core 默认以 `INFO` 级别、文本格式同时输出到控制台和 `~/.rooot
 
 `log.file` 可以是绝对路径、相对当前工作目录的路径，或者以 `~/` 开头的用户目录路径。Windows 属性文件中建议使用 `/`，例如 `C:/logs/rooot-core.log`；文件路径不能为空。配置示例不包含密钥。
 
-模型相关的非密钥配置也可用 `ROOOT_LLM_MODEL`、`ROOOT_LLM_BASE_URL`、`ROOOT_AGENT_MAX_STEPS` 覆盖；默认接口地址为 `https://api.deepseek.com/anthropic`。密钥按你的选择从用户配置文件读取。
+模型相关的非密钥配置也可用 `ROOOT_LLM_MODEL`、`ROOOT_LLM_BASE_URL`、`ROOOT_AGENT_MAX_STEPS` 覆盖；默认接口地址为 `https://api.deepseek.com/anthropic`。模型配置由 Core 进程在每次任务开始前读取。CLI 和 TUI 为获取连接地址也会解析同一个属性文件，但不使用模型密钥，也不通过 Socket 发送密钥。Core 启动后不会自动获得其他终端中新设置的环境变量；修改此类变量后需重启 Core。
 
 ## 协议和文档
 
-[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录 S0 支持的协议范围、请求与响应示例、错误码和由模型生成的 JSON Schema。S0 只实现当前阶段需要的 JSON-RPC 请求/响应子集。
+[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录 S2 支持的协议范围、请求与响应示例、事件信封、错误码和由模型生成的 JSON Schema。当前仍只实现项目需要的 JSON-RPC 子集。
 
 修改协议模型后，在 Windows 的项目根目录运行：
 
@@ -143,3 +166,5 @@ mvn verify
 想按请求的实际运行顺序阅读代码，可以从 [S0 学习笔记](docs/s0-guide.md)开始。
 
 S1 的执行流程、工具边界和测试方式见 [S1 学习笔记](docs/s1-guide.md)。
+
+S2 的进程通信、事件订阅和回放方式见 [S2 学习笔记](docs/s2-guide.md)。

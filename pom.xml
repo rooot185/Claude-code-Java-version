@@ -24,6 +24,7 @@
         <module>rooot-agent</module>
         <module>rooot-core</module>
         <module>rooot-cli</module>
+        <module>rooot-tui</module>
     </modules>
 
     <properties>
@@ -33,6 +34,8 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <victools.version>5.0.0</victools.version>
         <spring-ai.version>2.0.3</spring-ai.version>
+        <lanterna.version>3.1.5</lanterna.version>
+        <jline.version>4.4.3</jline.version>
     </properties>
 
     <dependencyManagement>

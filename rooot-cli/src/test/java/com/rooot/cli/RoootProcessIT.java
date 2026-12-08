@@ -2,10 +2,13 @@ package com.rooot.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.rooot.common.protocol.JsonCodec;
+import com.rooot.common.transport.SocketClient;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -23,6 +26,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 import org.junit.jupiter.api.Test;
@@ -66,6 +72,246 @@ class RoootProcessIT {
         ProcessResult cli = runCli(unusedPort(), "ping");
         assertNotEquals(0, cli.exitCode());
         assertTrue(cli.output().contains("core not running"), cli.output());
+        ProcessResult run = runCli(unusedPort(), "run", "--goal", "hello");
+        assertNotEquals(0, run.exitCode());
+        assertTrue(run.output().contains("core not running"), run.output());
+    }
+
+    // 两条连接同时观察一个真实 Core 进程；控制模型返回时机以验证并发和回放。
+    @Test
+    void twoSubscribersReceiveEventsAndReplaySurvivesRestart() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("subscriber-work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391", StandardCharsets.UTF_8);
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        CountDownLatch modelStarted = new CountDownLatch(1);
+        CountDownLatch releaseModel = new CountDownLatch(1);
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> {
+            modelStarted.countDown();
+            try {
+                if (!releaseModel.await(20, TimeUnit.SECONDS)) {
+                    exchange.close();
+                    return;
+                }
+                respondToModel(exchange, requests);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                exchange.close();
+            }
+        });
+        model.start();
+        Path configDirectory = Files.createDirectories(temporaryHome.resolve(".rooot"));
+        Files.writeString(configDirectory.resolve("config.properties"),
+                "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
+                        + model.getAddress().getPort() + "/anthropic\n", StandardCharsets.UTF_8);
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("subscribers-core.log");
+        Process core = coreProcess(port, log).start();
+        String runId;
+        try {
+            waitUntilListening(core, port, log);
+            try (SocketClient first = SocketClient.connect("127.0.0.1", port);
+                 SocketClient second = SocketClient.connect("127.0.0.1", port);
+                 SocketClient filtered = SocketClient.connect("127.0.0.1", port)) {
+                BlockingQueue<JsonNode> firstEvents = new LinkedBlockingQueue<>();
+                BlockingQueue<JsonNode> secondEvents = new LinkedBlockingQueue<>();
+                BlockingQueue<JsonNode> filteredEvents = new LinkedBlockingQueue<>();
+                first.onEvent(firstEvents::offer);
+                second.onEvent(secondEvents::offer);
+                filtered.onEvent(filteredEvents::offer);
+                Map<String, Object> subscription = Map.of("topics", List.of("run.*", "tool.*"), "scope", "global");
+                first.call("event.subscribe", subscription);
+                second.call("event.subscribe", subscription);
+                filtered.call("event.subscribe", Map.of("topics", List.of("*"),
+                        "scope", "run:20261208-120000-abcdef02"));
+                runId = first.call("agent.run", Map.of("goal", "读取 sample.txt", "workspace", work.toString()))
+                        .get("run_id").stringValue();
+                assertTrue(modelStarted.await(20, TimeUnit.SECONDS));
+                assertEquals("0.0.1", second.call("core.ping", Map.of("client", "observer"))
+                        .get("server_version").stringValue());
+                var busy = assertThrows(SocketClient.RemoteRpcException.class,
+                        () -> second.call("agent.run", Map.of("goal", "second", "workspace", work.toString())));
+                assertEquals(-32001, busy.code());
+                releaseModel.countDown();
+                List<JsonNode> one = waitForRun(firstEvents, runId);
+                List<JsonNode> two = waitForRun(secondEvents, runId);
+                assertTrue(one.stream().anyMatch(e -> "tool.call_started".equals(e.get("type").stringValue())));
+                assertEquals(one.stream().map(e -> e.get("type").stringValue()).toList(),
+                        two.stream().map(e -> e.get("type").stringValue()).toList());
+                assertTrue(filteredEvents.poll(250, TimeUnit.MILLISECONDS) == null);
+                // 第一条连接关闭后，另一条仍可接收下一次运行。
+                first.close();
+                String next = second.call("agent.run", Map.of("goal", "再次运行", "workspace", work.toString()))
+                        .get("run_id").stringValue();
+                assertFalse(waitForRun(secondEvents, next).isEmpty());
+            }
+        } finally {
+            releaseModel.countDown();
+            stopProcess(core);
+            model.stop(0);
+        }
+
+        int restartedPort = unusedPort();
+        Path restartedLog = temporaryHome.resolve("restarted-core.log");
+        Process restarted = coreProcess(restartedPort, restartedLog).start();
+        try {
+            waitUntilListening(restarted, restartedPort, restartedLog);
+            try (SocketClient replay = SocketClient.connect("127.0.0.1", restartedPort)) {
+                BlockingQueue<JsonNode> history = new LinkedBlockingQueue<>();
+                replay.onEvent(history::offer);
+                JsonNode result = replay.call("event.subscribe", Map.of("topics", List.of("tool.*"),
+                        "scope", "run:" + runId, "replay_from_run", runId, "workspace", work.toString()));
+                int count = result.get("replayed_count").asInt();
+                assertTrue(count >= 2);
+                for (int i = 0; i < count; i++) {
+                    JsonNode event = history.poll(5, TimeUnit.SECONDS);
+                    assertTrue(event != null && event.get("type").stringValue().startsWith("tool."));
+                }
+            }
+        } finally {
+            stopProcess(restarted);
+        }
+    }
+
+    @Test
+    void managedCoreLifecycleAndStalePidAreSafe() throws Exception {
+        int port = unusedPort();
+        try {
+            ProcessResult started = runCli(port, "core", "start");
+            assertEquals(0, started.exitCode(), started.output());
+            assertTrue(started.output().contains("started pid="), started.output());
+            assertTrue(runCli(port, "core", "status").output().startsWith("running"));
+            assertEquals(0, runCli(port, "ping").exitCode());
+            ProcessResult stopped = runCli(port, "core", "stop");
+            assertEquals(0, stopped.exitCode(), stopped.output());
+            assertTrue(stopped.output().contains("stopped pid="), stopped.output());
+            assertTrue(runCli(port, "core", "status").output().startsWith("not running"));
+        } finally {
+            runCli(port, "core", "stop");
+        }
+        Path state = Files.createDirectories(temporaryHome.resolve(".rooot")).resolve("core-process.json");
+        Files.writeString(state, JsonCodec.write(Map.of("pid", ProcessHandle.current().pid(),
+                "started_at", "2000-01-01T00:00:00Z", "host", "127.0.0.1", "port", port)));
+        ProcessResult stale = runCli(port, "core", "stop");
+        assertNotEquals(0, stale.exitCode());
+        assertTrue(stale.output().contains("身份不匹配"), stale.output());
+        assertTrue(ProcessHandle.current().isAlive());
+    }
+
+    // 模型配置在 Core 中读取：Core 的环境变量覆盖文件，另一个 CLI 的环境变量不改变它。
+    @Test
+    void coreEnvironmentControlsModelConfiguration() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("config-work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391");
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> respondToModel(exchange, requests));
+        model.start();
+        Path directory = Files.createDirectories(temporaryHome.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "llm.api-key=test-only-key\nagent.max-steps=20\nllm.base-url=http://127.0.0.1:"
+                        + model.getAddress().getPort() + "/anthropic\n", StandardCharsets.UTF_8);
+        try {
+            int firstPort = unusedPort();
+            Path firstLog = temporaryHome.resolve("env-core-one.log");
+            ProcessBuilder firstBuilder = coreProcess(firstPort, firstLog);
+            firstBuilder.environment().put("ROOOT_AGENT_MAX_STEPS", "1");
+            Process first = firstBuilder.start();
+            try {
+                waitUntilListening(first, firstPort, firstLog);
+                ProcessResult result = runCliIn(work, firstPort, "5", "run", "--goal", "读取 sample.txt");
+                assertNotEquals(0, result.exitCode(), result.output());
+                assertTrue(result.output().contains("exceeded_max_steps"), result.output());
+                assertEquals(1, requests.size());
+            } finally {
+                stopProcess(first);
+            }
+            requests.clear();
+            int secondPort = unusedPort();
+            Path secondLog = temporaryHome.resolve("env-core-two.log");
+            ProcessBuilder secondBuilder = coreProcess(secondPort, secondLog);
+            secondBuilder.environment().put("ROOOT_AGENT_MAX_STEPS", "2");
+            Process second = secondBuilder.start();
+            try {
+                waitUntilListening(second, secondPort, secondLog);
+                ProcessResult result = runCliIn(work, secondPort, "1", "run", "--goal", "读取 sample.txt");
+                assertEquals(0, result.exitCode(), result.output());
+                assertTrue(result.output().contains("[run] success"), result.output());
+                assertEquals(2, requests.size());
+            } finally {
+                stopProcess(second);
+            }
+        } finally {
+            model.stop(0);
+        }
+    }
+
+    // 同一个长期运行的 Core 在下一次任务开始前重新读取用户配置文件。
+    @Test
+    void coreReloadsModelFileBetweenRuns() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("reload-work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391");
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> respondToModel(exchange, requests));
+        model.start();
+        Path config = Files.createDirectories(temporaryHome.resolve(".rooot")).resolve("config.properties");
+        String base = "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
+                + model.getAddress().getPort() + "/anthropic\n";
+        Files.writeString(config, base + "agent.max-steps=1\n", StandardCharsets.UTF_8);
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("reload-core.log");
+        Process core = coreProcess(port, log).start();
+        try {
+            waitUntilListening(core, port, log);
+            ProcessResult first = runCliIn(work, port, "99", "run", "--goal", "读取 sample.txt");
+            assertNotEquals(0, first.exitCode(), first.output());
+            assertTrue(first.output().contains("exceeded_max_steps"), first.output());
+            requests.clear();
+            Files.writeString(config, base + "agent.max-steps=2\n", StandardCharsets.UTF_8);
+            ProcessResult second = runCliIn(work, port, "99", "run", "--goal", "读取 sample.txt");
+            assertEquals(0, second.exitCode(), second.output());
+            assertTrue(second.output().contains("[run] success"), second.output());
+            assertEquals(2, requests.size());
+        } finally {
+            stopProcess(core);
+            model.stop(0);
+        }
+    }
+
+    private ProcessResult runCliIn(Path work, int port, String maxSteps, String... args) throws Exception {
+        ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, args);
+        builder.directory(work.toFile());
+        builder.environment().put("ROOOT_AGENT_MAX_STEPS", maxSteps);
+        builder.redirectErrorStream(true);
+        Process process = builder.start();
+        try {
+            if (!process.waitFor(45, TimeUnit.SECONDS)) {
+                fail("CLI 在 45 秒内未退出");
+            }
+            return new ProcessResult(process.exitValue(),
+                    new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        } finally {
+            stopProcess(process);
+        }
+    }
+
+    private List<JsonNode> waitForRun(BlockingQueue<JsonNode> queue, String runId) throws Exception {
+        List<JsonNode> events = new ArrayList<>();
+        long deadline = System.nanoTime() + Duration.ofSeconds(35).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode event = queue.poll(1, TimeUnit.SECONDS);
+            if (event == null || !runId.equals(event.get("run_id").stringValue())) {
+                continue;
+            }
+            events.add(event);
+            if ("run.finished".equals(event.get("type").stringValue())) {
+                assertEquals("success", event.get("status").stringValue());
+                return events;
+            }
+        }
+        fail("未在规定时间收到 run.finished: " + runId);
+        return events;
     }
 
     // 功能：版本命令输出产品名和 S0 版本号。
@@ -83,15 +329,23 @@ class RoootProcessIT {
         ProcessResult noGoal = runCli(unusedPort(), "run", "--goal");
         assertNotEquals(0, noGoal.exitCode());
         assertTrue(noGoal.output().contains("--goal"), noGoal.output());
-        ProcessResult noKey = runCli(unusedPort(), "run", "--goal", "hello");
-        assertNotEquals(0, noKey.exitCode());
-        assertTrue(noKey.output().contains("缺少 llm.api-key"), noKey.output());
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("missing-key-core.log");
+        Process core = coreProcess(port, log).start();
+        try {
+            waitUntilListening(core, port, log);
+            ProcessResult noKey = runCli(port, "run", "--goal", "hello");
+            assertNotEquals(0, noKey.exitCode());
+            assertTrue(noKey.output().contains("缺少 llm.api-key"), noKey.output());
+        } finally {
+            stopProcess(core);
+        }
     }
 
-    // 功能：不启动 Core，真实 CLI 进程也能显示模型流和工具事件，并生成 JSONL。
-    // 设计：模型服务是监听本机随机端口的模拟服务，密钥和用户目录都使用测试数据。
+    // 功能：Core 与 CLI 是不同进程，CLI 显示模型流和工具事件，记录写入 CLI 的工作目录。
+    // 设计：模型服务使用本机随机端口，密钥和用户目录均为测试数据。
     @Test
-    void runUsesLocalModelAndPrintsToolProgressWithoutCore() throws Exception {
+    void runUsesCoreAndLocalModelAcrossProcesses() throws Exception {
         Path work = Files.createDirectory(temporaryHome.resolve("work"));
         Files.writeString(work.resolve("sample.txt"), "magic=7391", StandardCharsets.UTF_8);
         List<JsonNode> requests = new CopyOnWriteArrayList<>();
@@ -103,32 +357,40 @@ class RoootProcessIT {
             Files.writeString(configDirectory.resolve("config.properties"),
                     "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
                             + server.getAddress().getPort() + "/anthropic\n", StandardCharsets.UTF_8);
-            ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"),
-                    unusedPort(), "run", "--goal", "读取 sample.txt");
-            builder.directory(work.toFile());
-            builder.redirectErrorStream(true);
-            Process process = builder.start();
+            int port = unusedPort();
+            Path coreLog = temporaryHome.resolve("agent-core.log");
+            Process core = coreProcess(port, coreLog).start();
             try {
-                if (!process.waitFor(30, TimeUnit.SECONDS)) {
-                    fail("Agent CLI 在 30 秒内未退出");
-                }
-                String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-                assertEquals(0, process.exitValue(), output);
-                assertTrue(output.contains("[tool] read_file"), output);
-                assertTrue(output.contains("答案：7391"), output);
-                assertTrue(output.contains("[run] success"), output);
-                assertTrue(!output.contains("test-only-key"), output);
-                assertEquals(2, requests.size());
-                try (var files = Files.walk(work.resolve("runs"))) {
-                    Path events = files.filter(path -> path.getFileName().toString().equals("events.jsonl"))
-                            .findFirst().orElseThrow();
-                    List<JsonNode> lines = Files.readAllLines(events, StandardCharsets.UTF_8).stream()
-                            .map(JsonCodec::readTree).toList();
-                    assertEquals("run.started", lines.getFirst().get("type").stringValue());
-                    assertEquals("run.finished", lines.getLast().get("type").stringValue());
+                waitUntilListening(core, port, coreLog);
+                ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"),
+                        port, "run", "--goal", "读取 sample.txt");
+                builder.directory(work.toFile());
+                builder.redirectErrorStream(true);
+                Process process = builder.start();
+                try {
+                    if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                        fail("Agent CLI 在 30 秒内未退出");
+                    }
+                    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                    assertEquals(0, process.exitValue(), output);
+                    assertTrue(output.contains("[tool] read_file"), output);
+                    assertTrue(output.contains("答案：7391"), output);
+                    assertTrue(output.contains("[run] success"), output);
+                    assertTrue(!output.contains("test-only-key"), output);
+                    assertEquals(2, requests.size());
+                    try (var files = Files.walk(work.resolve("runs"))) {
+                        Path events = files.filter(path -> path.getFileName().toString().equals("events.jsonl"))
+                                .findFirst().orElseThrow();
+                        List<JsonNode> lines = Files.readAllLines(events, StandardCharsets.UTF_8).stream()
+                                .map(JsonCodec::readTree).toList();
+                        assertEquals("run.started", lines.getFirst().get("type").stringValue());
+                        assertEquals("run.finished", lines.getLast().get("type").stringValue());
+                    }
+                } finally {
+                    stopProcess(process);
                 }
             } finally {
-                stopProcess(process);
+                stopProcess(core);
             }
         } finally {
             server.stop(0);
@@ -211,8 +473,8 @@ class RoootProcessIT {
         builder.redirectErrorStream(true);
         Process process = builder.start();
         try {
-            if (!process.waitFor(20, TimeUnit.SECONDS)) {
-                fail("CLI 在 20 秒内未退出");
+            if (!process.waitFor(45, TimeUnit.SECONDS)) {
+                fail("CLI 在 45 秒内未退出");
             }
             String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             return new ProcessResult(process.exitValue(), output);

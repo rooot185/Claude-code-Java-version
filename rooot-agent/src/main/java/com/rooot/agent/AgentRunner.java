@@ -9,6 +9,7 @@ import com.rooot.agent.tool.ToolRegistry;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -27,31 +28,63 @@ public final class AgentRunner {
     private final Path workingDirectory;
     private final Consumer<AgentEvent> listener;
     private final PrintStream error;
+    private final Object publicationLock;
 
     public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
                        Consumer<AgentEvent> listener, PrintStream error) {
+        this(model, modelName, maxSteps, workingDirectory, listener, error, new Object());
+    }
+
+    /**
+     * publicationLock 与 Core 的回放/订阅共享：事件先落盘再广播，
+     * 回放读文件并注册实时订阅的过程中不能插入一条新事件。
+     */
+    public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
+                       Consumer<AgentEvent> listener, PrintStream error, Object publicationLock) {
         this.model = model;
         this.modelName = modelName;
         this.maxSteps = maxSteps;
         this.workingDirectory = workingDirectory;
         this.listener = listener;
         this.error = error;
+        this.publicationLock = java.util.Objects.requireNonNull(publicationLock);
     }
 
     public Result run(String goal) throws IOException {
+        return run(goal, newRunId());
+    }
+
+    /** Core 需要先返回运行 ID，因此允许调用方预先生成并传入。 */
+    public Result run(String goal, String runId) throws IOException {
         if (goal == null || goal.isBlank()) {
             throw new IllegalArgumentException("goal 不能为空");
         }
-        String runId = RUN_TIME.format(Clock.systemUTC().instant()) + "-"
-                + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
-        Path eventsPath = workingDirectory.resolve("runs").resolve(runId).resolve("events.jsonl");
+        if (!isValidRunId(runId)) {
+            throw new IllegalArgumentException("runId 格式无效");
+        }
+        Path realRoot = workingDirectory.toRealPath();
+        Path runs = realRoot.resolve("runs");
+        Files.createDirectories(runs);
+        if (!runs.toRealPath().startsWith(realRoot)) {
+            throw new IOException("运行记录目录超出工作目录");
+        }
+        Path runDirectory = runs.resolve(runId);
+        Files.createDirectories(runDirectory);
+        if (!runDirectory.toRealPath().startsWith(realRoot)) {
+            throw new IOException("运行记录目录超出工作目录");
+        }
+        Path eventsPath = runDirectory.resolve("events.jsonl");
         ToolRegistry registry = new ToolRegistry();
         registry.register(new ReadFileTool(workingDirectory));
         EventBus bus = new EventBus();
-        bus.subscribe(listener);
-
         try (EventWriter writer = new EventWriter(eventsPath, error)) {
-            bus.subscribe(writer);
+            bus.subscribe(event -> {
+                synchronized (publicationLock) {
+                    // 顺序不能交换：回放只能看到已经写完的一整行。
+                    writer.accept(event);
+                    listener.accept(event);
+                }
+            });
             bus.publish(AgentEvent.of("run.started", runId, Map.of("goal", goal)));
             AgentLoop.Outcome outcome;
             try {
@@ -69,6 +102,15 @@ public final class AgentRunner {
             bus.publish(AgentEvent.of("run.finished", runId, finished));
             return new Result(runId, outcome.status(), outcome.reason(), outcome.steps(), eventsPath);
         }
+    }
+
+    public static String newRunId() {
+        return RUN_TIME.format(Clock.systemUTC().instant()) + "-"
+                + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+    }
+
+    public static boolean isValidRunId(String runId) {
+        return runId != null && runId.matches("[0-9]{8}-[0-9]{6}-[0-9a-f]{8}");
     }
 
     public record Result(String runId, String status, String reason, int steps, Path eventsPath) {

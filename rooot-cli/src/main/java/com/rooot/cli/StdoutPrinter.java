@@ -1,12 +1,11 @@
 package com.rooot.cli;
 
-import com.rooot.agent.event.AgentEvent;
 import java.io.PrintStream;
-import java.util.Map;
 import java.util.function.Consumer;
+import tools.jackson.databind.JsonNode;
 
-/** 终端只是事件的一个订阅者，AgentLoop 不需要知道如何排版。 */
-final class StdoutPrinter implements Consumer<AgentEvent> {
+/** CLI 只理解网络事件，不再依赖 Core 进程内部的 Agent 类。 */
+final class StdoutPrinter implements Consumer<JsonNode> {
     private final PrintStream out;
     private final PrintStream error;
     private boolean inline;
@@ -17,40 +16,45 @@ final class StdoutPrinter implements Consumer<AgentEvent> {
     }
 
     @Override
-    public void accept(AgentEvent event) {
-        Map<String, Object> fields = event.fields();
-        switch (event.type()) {
-            case "run.started" -> out.println("[run] " + event.runId());
+    public void accept(JsonNode event) {
+        switch (text(event, "type")) {
+            case "run.started" -> out.println("[run] " + text(event, "run_id"));
             case "step.started" -> {
                 newlineIfNeeded();
-                out.println("[step " + fields.get("step") + "] planning...");
+                out.println("[step " + text(event, "step") + "] planning...");
             }
             case "llm.token" -> {
-                out.print(fields.get("token"));
+                out.print(text(event, "token"));
                 out.flush();
                 inline = true;
             }
             case "tool.call_started" -> {
                 newlineIfNeeded();
-                out.println("[tool] " + fields.get("tool_name") + " " + fields.get("params"));
+                out.println("[tool] " + text(event, "tool_name") + " " + text(event, "params"));
             }
-            case "tool.call_finished" -> out.println("[tool] " + fields.get("tool_name")
-                    + " done (" + fields.get("elapsed_ms") + " ms)");
-            case "tool.call_failed" -> error.println("[tool] " + fields.get("tool_name")
-                    + " failed: " + fields.get("error_message"));
+            case "tool.call_finished" -> out.println("[tool] " + text(event, "tool_name")
+                    + " done (" + text(event, "elapsed_ms") + " ms)");
+            case "tool.call_failed" -> error.println("[tool] " + text(event, "tool_name")
+                    + " failed: " + text(event, "error_message"));
             case "run.finished" -> {
                 newlineIfNeeded();
-                String status = String.valueOf(fields.get("status"));
-                out.println("[run] " + status + " (" + fields.get("steps") + " steps)");
+                String status = text(event, "status");
+                out.println("[run] " + status + " (" + text(event, "steps") + " steps)");
                 if (!"success".equals(status)) {
-                    String reason = String.valueOf(fields.getOrDefault("reason", "unknown"));
+                    String reason = text(event, "reason");
                     error.println("error: " + reason + explanation(reason));
                 }
             }
-            default -> {
-                // 部分事件只写入 JSONL，避免在终端重复显示用量等信息。
-            }
+            default -> { /* 用量等事件仍会写入 JSONL，由需要的客户端自行显示。 */ }
         }
+    }
+
+    static String text(JsonNode object, String name) {
+        JsonNode value = object == null ? null : object.get(name);
+        if (value == null || value.isNull()) {
+            return "";
+        }
+        return value.isString() ? value.stringValue() : value.toString();
     }
 
     private String explanation(String reason) {

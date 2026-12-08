@@ -15,6 +15,11 @@
             <groupId>com.rooot</groupId>
             <artifactId>rooot-common</artifactId>
         </dependency>
+        <!-- S2 起 Agent 在 Core 进程执行，CLI 只发送命令和接收事件。 -->
+        <dependency>
+            <groupId>com.rooot</groupId>
+            <artifactId>rooot-agent</artifactId>
+        </dependency>
         <!-- 只使用 Spring 基础启动能力；S0 不需要启动 HTTP 服务器。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

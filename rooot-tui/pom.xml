@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.rooot</groupId>
+        <artifactId>rooot-parent</artifactId>
+        <version>0.0.1</version>
+    </parent>
+    <artifactId>rooot-tui</artifactId>
+    <dependencies>
+        <dependency><groupId>com.rooot</groupId><artifactId>rooot-common</artifactId></dependency>
+        <dependency><groupId>com.googlecode.lanterna</groupId><artifactId>lanterna</artifactId><version>${lanterna.version}</version></dependency>
+        <dependency><groupId>org.jline</groupId><artifactId>jline-terminal</artifactId><version>${jline.version}</version></dependency>
+        <dependency><groupId>org.jline</groupId><artifactId>jline-terminal-jni</artifactId><version>${jline.version}</version></dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+    </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration><mainClass>com.rooot.tui.RoootTui</mainClass></configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

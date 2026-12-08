@@ -4,6 +4,8 @@ import com.rooot.agent.AgentRunner;
 import com.rooot.agent.event.AgentEvent;
 import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.protocol.EventPushEnvelope;
+import com.rooot.common.trace.TraceRecord;
+import com.rooot.common.trace.TraceSink;
 import com.rooot.core.rpc.InvalidParamsException;
 import com.rooot.core.rpc.RpcDispatcher;
 import com.rooot.core.rpc.RpcException;
@@ -28,6 +30,11 @@ import tools.jackson.databind.JsonNode;
 public final class EventHub {
     private final Object lock = new Object();
     private final List<Subscription> subscriptions = new ArrayList<>();
+    private final TraceSink trace;
+
+    public EventHub() { this(TraceSink.NONE); }
+
+    public EventHub(TraceSink trace) { this.trace = trace; }
 
     public Object publicationLock() {
         return lock;
@@ -37,6 +44,7 @@ public final class EventHub {
     public void publish(AgentEvent event) {
         synchronized (lock) {
             Map<String, Object> data = event.toMap();
+            trace.emit(TraceRecord.of("CORE", "event", "event", event.runId(), null, null, data));
             String frame = JsonCodec.write(EventPushEnvelope.of(data));
             subscriptions.removeIf(sub -> sub.matches(event.type(), event.runId())
                     && !sub.connection().send(frame));

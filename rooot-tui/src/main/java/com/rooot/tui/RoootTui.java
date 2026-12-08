@@ -5,7 +5,12 @@ import com.googlecode.lanterna.TextColor;
 import com.googlecode.lanterna.graphics.TextGraphics;
 import com.googlecode.lanterna.input.KeyStroke;
 import com.googlecode.lanterna.input.KeyType;
+import com.googlecode.lanterna.input.BasicCharacterPattern;
+import com.googlecode.lanterna.input.InputDecoder;
+import com.googlecode.lanterna.input.MouseAction;
+import com.googlecode.lanterna.input.MouseActionType;
 import com.googlecode.lanterna.screen.TerminalScreen;
+import com.googlecode.lanterna.terminal.MouseCaptureMode;
 import com.googlecode.lanterna.terminal.ansi.ANSITerminal;
 import com.rooot.common.config.ConfigException;
 import com.rooot.common.config.ConfigLoader;
@@ -89,6 +94,8 @@ public final class RoootTui {
         Terminal.SignalHandler oldResize = terminal.handle(Terminal.Signal.WINCH, signal -> bridge.resized());
         boolean started = false;
         try {
+            // 支持鼠标的终端可点击工具块；键盘操作始终可用。
+            bridge.setMouseCaptureMode(MouseCaptureMode.CLICK_RELEASE);
             screen.startScreen();
             started = true;
             screen.setCursorPosition(null);
@@ -110,6 +117,16 @@ public final class RoootTui {
                 }
                 KeyStroke key = screen.pollInput();
                 if (key != null) {
+                    if (key instanceof MouseAction mouse) {
+                        if (mouse.getActionType() == MouseActionType.CLICK_DOWN && mouse.getButton() == 1) {
+                            state.toggleRow(mouse.getPosition().getRow() - 1);
+                        } else if (mouse.getActionType() == MouseActionType.SCROLL_UP) {
+                            state.scroll(3);
+                        } else if (mouse.getActionType() == MouseActionType.SCROLL_DOWN) {
+                            state.scroll(-3);
+                        }
+                        continue;
+                    }
                     if (key.getKeyType() == KeyType.EOF || (key.getCharacter() != null
                             && (key.getCharacter() == 'q' || key.getCharacter() == 'Q'))) {
                         break;
@@ -119,6 +136,9 @@ public final class RoootTui {
                         case ArrowDown -> state.scroll(-1);
                         case PageUp -> state.scroll(10);
                         case PageDown -> state.scroll(-10);
+                        case Tab -> state.selectTool(false);
+                        case ReverseTab -> state.selectTool(true);
+                        case Enter -> state.toggleSelected();
                         default -> { }
                     }
                 }
@@ -133,7 +153,11 @@ public final class RoootTui {
             network.interrupt();
             try {
                 if (started) {
-                    screen.stopScreen();
+                    try {
+                        bridge.setMouseCaptureMode(null);
+                    } finally {
+                        screen.stopScreen();
+                    }
                 }
             } finally {
                 terminal.handle(Terminal.Signal.WINCH, oldResize);
@@ -158,7 +182,7 @@ public final class RoootTui {
                     params.put("workspace", workspace.toString());
                 }
                 client.call("event.subscribe", params);
-                state.status("已连接 " + config.address() + "  |  ↑↓/PgUp/PgDn 滚动  q 退出");
+                state.status("已连接 " + config.address() + "  |  ↑↓ 滚动  Tab 选工具  Enter 展开  q 退出");
                 client.disconnected().get();
             } catch (SocketClient.RemoteRpcException e) {
                 state.status("订阅失败：" + e.getMessage());
@@ -183,6 +207,13 @@ public final class RoootTui {
 
     static void render(TerminalScreen screen, TuiState state) throws IOException {
         render(screen, state.view(Math.max(0, screen.getTerminalSize().getRows() - 1)));
+    }
+
+    /** Windows 终端可能发送单独的 CR；Lanterna 默认只把 LF 或 CR+NUL 识别成 Enter。 */
+    static void configureEnterKey(InputDecoder decoder) {
+        decoder.addProfile(() -> List.of(
+                new BasicCharacterPattern(new KeyStroke(KeyType.Enter), '\r'),
+                new BasicCharacterPattern(new KeyStroke(KeyType.Enter), '\r', '\n')));
     }
 
     private static void render(TerminalScreen screen, TuiState.View view) throws IOException {
@@ -214,6 +245,7 @@ public final class RoootTui {
         private JLineBridge(Terminal terminal) {
             super(terminal.input(), terminal.output(), StandardCharsets.UTF_8);
             this.terminal = terminal;
+            configureEnterKey(getInputDecoder());
         }
 
         @Override

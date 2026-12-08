@@ -17,6 +17,7 @@ import tools.jackson.databind.JsonNode;
 
 /** 统一完成参数解析、超时、事件记录和错误转换，不让工具异常打断整个循环。 */
 public final class ToolInvoker {
+    private static final int MAX_EVENT_FIELD_JSON_CHARS = 256 * 1024;
     private final ToolRegistry registry;
     private final EventBus bus;
     private final String runId;
@@ -39,7 +40,7 @@ public final class ToolInvoker {
         }
         bus.publish(AgentEvent.of("tool.call_started", runId, Map.of(
                 "tool_use_id", call.id(), "tool_name", call.name(),
-                "params", arguments == null ? Map.of() : arguments)));
+                "params", eventParams(arguments))));
 
         AgentTool tool = registry.find(call.name());
         if (tool == null) {
@@ -55,7 +56,7 @@ public final class ToolInvoker {
         try {
             JsonNode input = arguments;
             future = executor.submit(() -> tool.execute(input));
-            ToolResult result = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            ToolResult result = future.get(tool.invocationTimeout(timeout).toMillis(), TimeUnit.MILLISECONDS);
             if (result == null) {
                 return fail(call, "runtime_error", "工具没有返回结果", started);
             }
@@ -64,6 +65,7 @@ public final class ToolInvoker {
             } else {
                 bus.publish(AgentEvent.of("tool.call_finished", runId, Map.of(
                         "tool_use_id", call.id(), "tool_name", call.name(),
+                        "output", eventText(result.content(), MAX_EVENT_FIELD_JSON_CHARS),
                         "elapsed_ms", elapsedMillis(started))));
             }
             return result;
@@ -88,8 +90,31 @@ public final class ToolInvoker {
     private void publishFailure(ToolCall call, ToolResult result, long started) {
         bus.publish(AgentEvent.of("tool.call_failed", runId, Map.of(
                 "tool_use_id", call.id(), "tool_name", call.name(),
-                "error_type", result.errorType(), "error_message", result.content(),
+                "error_type", result.errorType(), "error_message", eventText(result.content(), MAX_EVENT_FIELD_JSON_CHARS),
                 "elapsed_ms", elapsedMillis(started))));
+    }
+
+    private static Object eventParams(JsonNode arguments) {
+        if (arguments == null) return Map.of();
+        String json = JsonCodec.write(arguments);
+        if (json.length() <= MAX_EVENT_FIELD_JSON_CHARS) return arguments;
+        // 事件的单行上限小于工具参数可能达到的大小；实际工具仍收到原始参数。
+        return Map.of("truncated", true, "preview", eventText(json, MAX_EVENT_FIELD_JSON_CHARS / 2));
+    }
+
+    private static String eventText(String value, int maxJsonChars) {
+        if (JsonCodec.write(value).length() <= maxJsonChars) return value;
+        String suffix = "\n[truncated in event; full value remains available to the agent]";
+        int low = 0;
+        int high = value.length();
+        while (low < high) {
+            int middle = (low + high + 1) / 2;
+            if (JsonCodec.write(value.substring(0, middle) + suffix).length() <= maxJsonChars) low = middle;
+            else high = middle - 1;
+        }
+        // 不在 UTF-16 代理对的中间截断，避免把一个字符拆成无效片段。
+        if (low > 0 && low < value.length() && Character.isHighSurrogate(value.charAt(low - 1))) low--;
+        return value.substring(0, low) + suffix;
     }
 
     private long elapsedMillis(long started) {

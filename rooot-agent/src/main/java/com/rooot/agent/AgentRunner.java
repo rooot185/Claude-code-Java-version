@@ -5,7 +5,12 @@ import com.rooot.agent.event.EventBus;
 import com.rooot.agent.event.EventWriter;
 import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.tool.ReadFileTool;
+import com.rooot.agent.tool.WriteFileTool;
+import com.rooot.agent.tool.ListDirTool;
+import com.rooot.agent.tool.BashTool;
+import com.rooot.agent.tool.TaskTools;
 import com.rooot.agent.tool.ToolRegistry;
+import com.rooot.agent.task.TaskManager;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
@@ -76,6 +81,10 @@ public final class AgentRunner {
         Path eventsPath = runDirectory.resolve("events.jsonl");
         ToolRegistry registry = new ToolRegistry();
         registry.register(new ReadFileTool(workingDirectory));
+        registry.register(new WriteFileTool(workingDirectory));
+        registry.register(new ListDirTool(workingDirectory));
+        registry.register(new BashTool(workingDirectory));
+        TaskTools.register(registry, new TaskManager(runDirectory));
         EventBus bus = new EventBus();
         try (EventWriter writer = new EventWriter(eventsPath, error)) {
             bus.subscribe(event -> {

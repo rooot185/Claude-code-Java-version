@@ -1,8 +1,8 @@
 # RoootClaude
 
-RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S2：通过进程间通信提供事件**。
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S3：追踪与自主规划**。
 
-S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史。
+S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史；S3 增加跨层追踪、任务规划和执行工具。
 
 ## 从一次 ping 看架构
 
@@ -33,6 +33,7 @@ CLI 的可执行 JAR 复用了 Spring Boot 的 Maven 打包插件来携带依赖
 - JDK 21。
 - Maven 3.9.9，或其他与 Spring Boot 4.1.3 兼容的 Maven 版本。
 - Windows 可直接使用下面的 `.cmd` 启动脚本；其他系统可以运行对应的 `java -jar` 命令。
+- Windows 执行 `bash` 工具需要 Git for Windows 自带的 Git Bash，并让 Git 在 `PATH` 中可发现。
 - `ping` 和 `--version` 不需要模型密钥；运行 Agent 需要 DeepSeek API Key 及可用额度。
 
 ## 构建和运行
@@ -75,7 +76,7 @@ pong server=0.0.1 uptime=1234ms latency=10ms
 .\rooot-tui.cmd
 ```
 
-再发起一次 Agent 任务。S2 的 `run` 需要 Core 已启动：
+再发起一次 Agent 任务。`run` 需要 Core 已启动：
 
 ```powershell
 .\rooot.cmd run --goal "请读取 README.md 并用三句话介绍这个项目"
@@ -83,13 +84,26 @@ pong server=0.0.1 uptime=1234ms latency=10ms
 
 终端显示模型文本和工具调用，运行记录写入当前工作目录下的 `runs/<run_id>/events.jsonl`。文件读取只接受相对于当前工作目录的路径；读取到的内容会发送给 DeepSeek。改变当前目录后，可以通过启动脚本的绝对路径运行其他项目，例如 `& 'E:\path\to\RoootClaude\rooot.cmd' run --goal "..."`。
 
-TUI 中可使用方向键或 PageUp/PageDown 滚动，按 `q` 退出。CLI 输出的 `[run]` 后面是运行 ID；要回放其他项目中的记录，可执行：
+TUI 中可使用方向键或 PageUp/PageDown 滚动，按 Tab 或 Shift+Tab 选择工具，按 Enter 展开或折叠详情，按 `q` 退出；支持鼠标的终端也可以点击工具行。CLI 输出的 `[run]` 后面是运行 ID；要回放其他项目中的记录，可执行：
 
 ```powershell
 .\rooot-tui.cmd --replay '<run_id>' --workspace 'E:\path\to\your-project'
 ```
 
 不指定 `--workspace` 时，回放从启动 TUI 的当前目录查找。断线后从头回放可能再次显示之前看过的事件。`.cmd` 会在正常退出时恢复原控制台代码页；也可以在 UTF-8 的交互终端直接使用 JAR。
+
+复杂目标可以由模型自行拆成任务，任务文件存放在发起运行的目录下 `runs/<run_id>/.tasks/`。`write_file` 会创建或覆盖文件；`bash` 使用当前用户权限运行命令，并不是沙箱，命令可以访问工作目录以外的文件。
+
+Core 默认把跨层追踪写入 `~/.rooot/traces/daemon.jsonl`。查看时无需启动 Core 或提供模型密钥：
+
+```powershell
+.\rooot.cmd trace
+.\rooot.cmd trace '<run_id>' --layer llm
+.\rooot.cmd trace --direction 'CORE→LLM' --raw
+.\rooot.cmd trace --follow
+```
+
+默认记录完整的模型层消息和回复，内容可能包含你的目标、工具参数或文件内容；这不是底层 HTTP 报文。普通退出时最多等待 10 秒让 trace 队列写完，超时会提示可能丢失记录；强制结束也可能丢失排队中的记录。当前 trace 文件不自动轮转。
 
 由 `core start` 启动的后台进程可用下面的命令停止：
 
@@ -141,6 +155,8 @@ Core 默认以 `INFO` 级别、文本格式同时输出到控制台和 `~/.rooot
 
 模型相关的非密钥配置也可用 `ROOOT_LLM_MODEL`、`ROOOT_LLM_BASE_URL`、`ROOOT_AGENT_MAX_STEPS` 覆盖；默认接口地址为 `https://api.deepseek.com/anthropic`。模型配置由 Core 进程在每次任务开始前读取。CLI 和 TUI 为获取连接地址也会解析同一个属性文件，但不使用模型密钥，也不通过 Socket 发送密钥。Core 启动后不会自动获得其他终端中新设置的环境变量；修改此类变量后需重启 Core。
 
+trace 的可选属性为 `trace.enabled`、`trace.file`、`trace.include-llm-payload`，对应环境变量 `ROOOT_TRACE_ENABLED`、`ROOOT_TRACE_FILE`、`ROOOT_TRACE_INCLUDE_LLM_PAYLOAD`。布尔值使用 `true` 或 `false`；默认启用、默认记录完整模型内容。设置环境变量时需在启动 Core 的终端中设置，查看自定义 trace 文件的 CLI 终端也需读取同一文件路径。无需新增配置即可使用默认行为。
+
 ## 协议和文档
 
 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录 S2 支持的协议范围、请求与响应示例、事件信封、错误码和由模型生成的 JSON Schema。当前仍只实现项目需要的 JSON-RPC 子集。
@@ -168,3 +184,5 @@ mvn verify
 S1 的执行流程、工具边界和测试方式见 [S1 学习笔记](docs/s1-guide.md)。
 
 S2 的进程通信、事件订阅和回放方式见 [S2 学习笔记](docs/s2-guide.md)。
+
+S3 的任务工具、trace 和终端交互见 [S3 学习笔记](docs/s3-guide.md)。

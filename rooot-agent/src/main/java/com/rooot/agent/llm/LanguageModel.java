@@ -10,6 +10,12 @@ import org.springframework.ai.tool.definition.ToolDefinition;
 public interface LanguageModel extends AutoCloseable {
     Response chat(List<Message> messages, List<ToolDefinition> tools, Consumer<String> onText) throws Exception;
 
+    /** 默认实现保持旧模型兼容；追踪包装器可以使用步骤编号关联一轮调用。 */
+    default Response chat(List<Message> messages, List<ToolDefinition> tools,
+                          Consumer<String> onText, int step) throws Exception {
+        return chat(messages, tools, onText);
+    }
+
     @Override
     default void close() {
         // 模拟模型通常没有需要释放的资源。

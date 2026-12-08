@@ -24,6 +24,8 @@ import org.springframework.ai.chat.messages.UserMessage;
 public final class AgentLoop {
     private static final String SYSTEM_PROMPT = "You are Rooot, a helpful coding assistant. "
             + "Use available tools when needed to complete the user's goal. "
+            + "For a multi-step goal, consider creating and updating tasks to plan and track progress. "
+            + "Task dependencies are planning hints; use task_list to inspect the plan when useful. "
             + "When the goal is complete, respond with a final answer.";
     private final LanguageModel model;
     private final String modelName;
@@ -55,7 +57,7 @@ public final class AgentLoop {
             LanguageModel.Response response;
             try {
                 response = model.chat(List.copyOf(history), registry.definitions(),
-                        text -> bus.publish(AgentEvent.of("llm.token", runId, Map.of("token", text))));
+                        text -> bus.publish(AgentEvent.of("llm.token", runId, Map.of("token", text))), step);
             } catch (Exception e) {
                 // 服务端错误可能包含请求内容或凭据，只记录稳定的失败原因。
                 if (Thread.currentThread().isInterrupted() || e instanceof InterruptedException) {

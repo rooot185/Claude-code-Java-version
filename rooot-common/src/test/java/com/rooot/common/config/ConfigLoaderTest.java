@@ -26,6 +26,9 @@ class ConfigLoaderTest {
         assertEquals(RoootConfig.LogLevel.INFO, config.logLevel());
         assertEquals(userHome.resolve(".rooot/logs/core.log"), config.logFile());
         assertEquals(RoootConfig.LogFormat.TEXT, config.logFormat());
+        assertTrue(config.traceEnabled());
+        assertTrue(config.traceIncludeLlmPayload());
+        assertEquals(userHome.resolve(".rooot/traces/daemon.jsonl"), config.traceFile());
     }
 
     // 功能：属性文件覆盖默认值，环境变量继续覆盖属性文件。
@@ -79,5 +82,31 @@ class ConfigLoaderTest {
         ConfigException file = assertThrows(ConfigException.class,
                 () -> ConfigLoader.load(userHome, Map.of("ROOOT_LOG_FILE", "  ")));
         assertTrue(file.getMessage().contains("log.file"));
+    }
+
+    @Test
+    void traceConfigurationFollowsExistingOverrideOrder() throws IOException {
+        Path directory = Files.createDirectories(userHome.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "\uFEFFtrace.enabled=false\ntrace.file=~/from-file.jsonl\ntrace.include-llm-payload=false\n");
+        RoootConfig file = ConfigLoader.load(userHome, Map.of());
+        assertEquals(false, file.traceEnabled());
+        assertEquals(false, file.traceIncludeLlmPayload());
+        assertEquals(userHome.resolve("from-file.jsonl"), file.traceFile());
+
+        RoootConfig env = ConfigLoader.load(userHome, Map.of("ROOOT_TRACE_ENABLED", "true",
+                "ROOOT_TRACE_FILE", "~/from-env.jsonl", "ROOOT_TRACE_INCLUDE_LLM_PAYLOAD", "true"));
+        assertTrue(env.traceEnabled());
+        assertTrue(env.traceIncludeLlmPayload());
+        assertEquals(userHome.resolve("from-env.jsonl"), env.traceFile());
+        assertTrue(assertThrows(ConfigException.class,
+                () -> ConfigLoader.load(userHome, Map.of("ROOOT_TRACE_ENABLED", "maybe")))
+                .getMessage().contains("trace.enabled"));
+        assertTrue(assertThrows(ConfigException.class,
+                () -> ConfigLoader.load(userHome, Map.of("ROOOT_TRACE_FILE", " ")))
+                .getMessage().contains("trace.file"));
+        assertTrue(assertThrows(ConfigException.class,
+                () -> ConfigLoader.load(userHome, Map.of("ROOOT_TRACE_INCLUDE_LLM_PAYLOAD", "maybe")))
+                .getMessage().contains("trace.include-llm-payload"));
     }
 }

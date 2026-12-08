@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.googlecode.lanterna.TerminalSize;
+import com.googlecode.lanterna.input.DefaultKeyDecodingProfile;
+import com.googlecode.lanterna.input.InputDecoder;
+import com.googlecode.lanterna.input.KeyType;
 import com.googlecode.lanterna.screen.TerminalScreen;
 import com.googlecode.lanterna.terminal.virtual.DefaultVirtualTerminal;
 import com.rooot.common.config.RoootConfig;
@@ -50,6 +53,41 @@ class TuiStateTest {
             assertTrue(line.contains("run"), line);
         } finally {
             screen.stopScreen();
+        }
+    }
+
+    @Test
+    void streamsRawTextAndTogglesToolDetailsByKeyboardOrRow() {
+        TuiState state = new TuiState();
+        state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\"Hello\"}"));
+        state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\" world **原文**\"}"));
+        state.event(JsonCodec.readTree("{\"type\":\"step.started\",\"step\":2}"));
+        state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\"第二块\"}"));
+        assertTrue(state.view(20).lines().contains("Hello world **原文**"));
+        assertTrue(state.view(20).lines().contains("第二块"));
+
+        state.event(JsonCodec.readTree("{\"type\":\"tool.call_started\",\"run_id\":\"r\","
+                + "\"tool_use_id\":\"c1\",\"tool_name\":\"read_file\",\"params\":{\"path\":\"a.txt\"}}"));
+        state.event(JsonCodec.readTree("{\"type\":\"tool.call_finished\",\"run_id\":\"r\","
+                + "\"tool_use_id\":\"c1\",\"output\":\"文件内容\",\"elapsed_ms\":5}"));
+        assertTrue(state.view(20).lines().stream().noneMatch(line -> line.contains("文件内容")));
+        state.toggleSelected();
+        assertTrue(state.view(20).lines().stream().anyMatch(line -> line.contains("文件内容")));
+        TuiState.View expanded = state.view(20);
+        int toolRow = java.util.stream.IntStream.range(0, expanded.lines().size())
+                .filter(i -> expanded.lines().get(i).contains("tool read_file")).findFirst().orElseThrow();
+        state.toggleRow(toolRow);
+        assertTrue(state.view(20).lines().stream().noneMatch(line -> line.contains("文件内容")));
+    }
+
+    @Test
+    void enterKeyAcceptsWindowsCrAndOtherCommonLineEndings() throws Exception {
+        for (String input : List.of("\r", "\n", "\r\n")) {
+            InputDecoder decoder = new InputDecoder(new java.io.StringReader(input));
+            decoder.addProfile(new DefaultKeyDecodingProfile());
+            RoootTui.configureEnterKey(decoder);
+            assertEquals(KeyType.Enter, decoder.getNextCharacter(true).getKeyType());
+            assertEquals(KeyType.EOF, decoder.getNextCharacter(true).getKeyType());
         }
     }
 

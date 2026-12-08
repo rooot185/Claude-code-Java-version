@@ -4,6 +4,8 @@ import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.protocol.JsonRpcFailure;
 import com.rooot.common.protocol.JsonRpcSuccess;
 import com.rooot.common.protocol.RpcCodes;
+import com.rooot.common.trace.TraceRecord;
+import com.rooot.common.trace.TraceSink;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
@@ -18,6 +20,11 @@ import tools.jackson.databind.JsonNode;
 public final class RpcDispatcher {
     private static final Logger LOGGER = LoggerFactory.getLogger(RpcDispatcher.class);
     private final Map<String, ConnectedHandler> handlers = new ConcurrentHashMap<>();
+    private final TraceSink trace;
+
+    public RpcDispatcher() { this(TraceSink.NONE); }
+
+    public RpcDispatcher(TraceSink trace) { this.trace = trace; }
 
     @FunctionalInterface
     public interface Handler {
@@ -28,6 +35,7 @@ public final class RpcDispatcher {
     public interface Connection {
         boolean send(String json);
         void close();
+        default String traceClientId() { return null; }
     }
 
     @FunctionalInterface
@@ -75,6 +83,9 @@ public final class RpcDispatcher {
 
         String id = idNode.stringValue();
         String method = methodNode.stringValue();
+        // 只有信封合法时才算一个命令；此时 agent.run 还没有生成 run ID。
+        trace.emit(TraceRecord.of("CLIENT→CORE", "ipc", "command", null, null,
+                connection == null ? null : connection.traceClientId(), root));
         ConnectedHandler handler = handlers.get(method);
         if (handler == null) {
             return failure(id, RpcCodes.METHOD_NOT_FOUND, "Method not found");

@@ -5,6 +5,8 @@ import com.rooot.common.config.ConfigException;
 import com.rooot.common.config.ConfigLoader;
 import com.rooot.common.config.RoootConfig;
 import com.rooot.common.protocol.PongResult;
+import com.rooot.common.trace.TraceWriter;
+import com.rooot.common.trace.TraceSink;
 import com.rooot.core.logging.CoreLoggingListener;
 import com.rooot.core.agent.AgentService;
 import com.rooot.core.events.EventHub;
@@ -49,9 +51,18 @@ public class RoootCoreApplication {
      * 业务处理函数负责验证自己的参数并构造结果。
      */
     @Bean
+    RpcDispatcher rpcDispatcher(TraceWriter trace) {
+        return createDispatcher(trace);
+    }
+
+    /** 无 Spring 容器的协议测试仍可直接构造不启用 trace 的分发器。 */
     RpcDispatcher rpcDispatcher() {
+        return createDispatcher(TraceSink.NONE);
+    }
+
+    private RpcDispatcher createDispatcher(TraceSink trace) {
         long startedAtNanos = System.nanoTime();
-        RpcDispatcher dispatcher = new RpcDispatcher();
+        RpcDispatcher dispatcher = new RpcDispatcher(trace);
         dispatcher.register("core.ping", params -> {
             JsonNode client = params == null ? null : params.get("client");
             if (params == null || !params.isObject() || client == null || !client.isString()) {
@@ -66,20 +77,26 @@ public class RoootCoreApplication {
     }
 
     @Bean
-    EventHub eventHub() {
-        return new EventHub();
+    EventHub eventHub(TraceWriter trace) {
+        return new EventHub(trace);
     }
 
     @Bean(destroyMethod = "close")
-    AgentService agentService(EventHub hub) {
-        return new AgentService(hub);
+    TraceWriter traceWriter(RoootConfig config) {
+        return new TraceWriter(config.traceFile(), config.traceEnabled(), System.err);
+    }
+
+    @Bean(destroyMethod = "close")
+    AgentService agentService(EventHub hub, TraceWriter trace, RoootConfig config) {
+        return new AgentService(hub, trace, config.traceEnabled(), config.traceIncludeLlmPayload());
     }
 
     /** Spring 启动和关闭时，会分别调用 SocketServer 的生命周期方法。 */
     @Bean
-    SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher, EventHub hub, AgentService agent) {
+    SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher, EventHub hub, AgentService agent,
+                              TraceWriter trace) {
         dispatcher.register("agent.run", agent::start);
         dispatcher.registerConnected("event.subscribe", hub::subscribe);
-        return new SocketServer(config.host(), config.port(), dispatcher, hub::unsubscribe);
+        return new SocketServer(config.host(), config.port(), dispatcher, hub::unsubscribe, trace);
     }
 }

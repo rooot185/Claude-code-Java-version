@@ -3,6 +3,8 @@ package com.rooot.core.transport;
 import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.protocol.JsonRpcFailure;
 import com.rooot.common.protocol.RpcCodes;
+import com.rooot.common.trace.TraceRecord;
+import com.rooot.common.trace.TraceSink;
 import com.rooot.core.rpc.RpcDispatcher;
 import java.io.BufferedInputStream;
 import java.io.BufferedWriter;
@@ -14,6 +16,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -27,6 +31,7 @@ import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
+import tools.jackson.databind.JsonNode;
 
 /**
  * TCP 服务端。一个平台线程负责接受连接，每个客户端由独立虚拟线程处理。
@@ -38,6 +43,7 @@ public final class SocketServer implements SmartLifecycle {
     private final int port;
     private final RpcDispatcher dispatcher;
     private final Consumer<RpcDispatcher.Connection> onDisconnect;
+    private final TraceSink trace;
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
 
     private volatile boolean running;
@@ -50,10 +56,16 @@ public final class SocketServer implements SmartLifecycle {
 
     public SocketServer(String host, int port, RpcDispatcher dispatcher,
                         Consumer<RpcDispatcher.Connection> onDisconnect) {
+        this(host, port, dispatcher, onDisconnect, TraceSink.NONE);
+    }
+
+    public SocketServer(String host, int port, RpcDispatcher dispatcher,
+                        Consumer<RpcDispatcher.Connection> onDisconnect, TraceSink trace) {
         this.host = host;
         this.port = port;
         this.dispatcher = dispatcher;
         this.onDisconnect = onDisconnect;
+        this.trace = trace;
     }
 
     /** Spring 容器启动时绑定端口，端口被占用时让启动明确失败。 */
@@ -118,7 +130,7 @@ public final class SocketServer implements SmartLifecycle {
         ClientConnection connection = null;
         try (client;
              BufferedInputStream input = new BufferedInputStream(client.getInputStream())) {
-            connection = new ClientConnection(client);
+            connection = new ClientConnection(client, trace);
             NdjsonFrameReader reader = new NdjsonFrameReader(input);
             while (running && !client.isClosed()) {
                 String frame;
@@ -155,13 +167,16 @@ public final class SocketServer implements SmartLifecycle {
     private static final class ClientConnection implements RpcDispatcher.Connection {
         private static final int MAX_QUEUED_LINES = 16384;
         private final Socket socket;
+        private final TraceSink trace;
+        private final String clientId = "client-" + UUID.randomUUID().toString().substring(0, 8);
         private final BufferedWriter output;
         private final BlockingQueue<Frame> frames = new ArrayBlockingQueue<>(MAX_QUEUED_LINES);
         private final AtomicBoolean closed = new AtomicBoolean();
         private final Thread writer;
 
-        private ClientConnection(Socket socket) throws IOException {
+        private ClientConnection(Socket socket, TraceSink trace) throws IOException {
             this.socket = socket;
+            this.trace = trace;
             this.output = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
             this.writer = Thread.ofVirtual().name("rooot-ipc-writer").unstarted(this::writeLoop);
             this.writer.start();
@@ -171,6 +186,8 @@ public final class SocketServer implements SmartLifecycle {
         public boolean send(String json) {
             return enqueue(new Frame(json, null));
         }
+
+        @Override public String traceClientId() { return clientId; }
 
         private void sendAndWait(String json) {
             CompletableFuture<Void> sent = new CompletableFuture<>();
@@ -198,6 +215,7 @@ public final class SocketServer implements SmartLifecycle {
                     output.write(frame.json());
                     output.write('\n');
                     output.flush();
+                    traceSent(frame.json());
                     if (frame.sent() != null) {
                         frame.sent().complete(null);
                     }
@@ -209,6 +227,31 @@ public final class SocketServer implements SmartLifecycle {
             } finally {
                 close();
             }
+        }
+
+        /** 已经成功写入连接后再记录；不表示对方的业务代码已经处理消息。 */
+        private void traceSent(String json) {
+            try {
+                JsonNode root = JsonCodec.readTree(json);
+                if (root == null || !root.isObject()) return;
+                if (root.get("kind") != null && "event".equals(root.get("kind").stringValue())) {
+                    JsonNode event = root.get("event");
+                    trace.emit(TraceRecord.of("CORE→CLIENT", "ipc", "push", text(event, "run_id"),
+                            null, clientId, Map.of("event_type", text(event, "type"))));
+                } else {
+                    JsonNode result = root.get("result");
+                    String runId = text(result, "run_id");
+                    trace.emit(TraceRecord.of("CORE→CLIENT", "ipc", root.get("error") == null ? "response" : "error",
+                            runId.isEmpty() ? null : runId, null, clientId, root));
+                }
+            } catch (RuntimeException ignored) {
+                // trace 解析或写入不能改变已经成功发送的响应。
+            }
+        }
+
+        private static String text(JsonNode node, String field) {
+            JsonNode value = node == null ? null : node.get(field);
+            return value == null || !value.isString() ? "" : value.stringValue();
         }
 
         @Override

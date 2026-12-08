@@ -1,7 +1,7 @@
 package com.rooot.common.config;
 
 import java.io.IOException;
-import java.io.Reader;
+import java.io.BufferedReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -20,6 +20,9 @@ public final class ConfigLoader {
     public static final String ENV_LOG_LEVEL = "ROOOT_LOG_LEVEL";
     public static final String ENV_LOG_FILE = "ROOOT_LOG_FILE";
     public static final String ENV_LOG_FORMAT = "ROOOT_LOG_FORMAT";
+    public static final String ENV_TRACE_ENABLED = "ROOOT_TRACE_ENABLED";
+    public static final String ENV_TRACE_FILE = "ROOOT_TRACE_FILE";
+    public static final String ENV_TRACE_INCLUDE_LLM_PAYLOAD = "ROOOT_TRACE_INCLUDE_LLM_PAYLOAD";
 
     private ConfigLoader() {
     }
@@ -37,7 +40,10 @@ public final class ConfigLoader {
         Path configFile = userHome.resolve(".rooot").resolve("config.properties");
         Properties properties = new Properties();
         if (Files.exists(configFile)) {
-            try (Reader reader = Files.newBufferedReader(configFile, StandardCharsets.UTF_8)) {
+            try (BufferedReader reader = Files.newBufferedReader(configFile, StandardCharsets.UTF_8)) {
+                // Windows 编辑器可能写入 UTF-8 BOM；它不是第一个属性名的一部分。
+                reader.mark(1);
+                if (reader.read() != '\uFEFF') reader.reset();
                 properties.load(reader);
             } catch (IOException | IllegalArgumentException e) {
                 throw new ConfigException("无法读取配置文件: " + configFile, e);
@@ -50,6 +56,9 @@ public final class ConfigLoader {
         String levelText = properties.getProperty("log.level", RoootConfig.DEFAULT_LOG_LEVEL.name());
         String fileText = properties.getProperty("log.file", RoootConfig.defaultLogFile(userHome).toString());
         String formatText = properties.getProperty("log.format", RoootConfig.DEFAULT_LOG_FORMAT.name());
+        String traceEnabledText = properties.getProperty("trace.enabled", "true");
+        String traceFileText = properties.getProperty("trace.file", RoootConfig.defaultTraceFile(userHome).toString());
+        String tracePayloadText = properties.getProperty("trace.include-llm-payload", "true");
         if (environment.containsKey(ENV_HOST)) {
             host = environment.get(ENV_HOST);
         }
@@ -64,6 +73,15 @@ public final class ConfigLoader {
         }
         if (environment.containsKey(ENV_LOG_FORMAT)) {
             formatText = environment.get(ENV_LOG_FORMAT);
+        }
+        if (environment.containsKey(ENV_TRACE_ENABLED)) {
+            traceEnabledText = environment.get(ENV_TRACE_ENABLED);
+        }
+        if (environment.containsKey(ENV_TRACE_FILE)) {
+            traceFileText = environment.get(ENV_TRACE_FILE);
+        }
+        if (environment.containsKey(ENV_TRACE_INCLUDE_LLM_PAYLOAD)) {
+            tracePayloadText = environment.get(ENV_TRACE_INCLUDE_LLM_PAYLOAD);
         }
 
         if (host == null || host.isBlank()) {
@@ -80,7 +98,9 @@ public final class ConfigLoader {
             throw new ConfigException("port 必须是 1 到 65535 之间的整数");
         }
         return new RoootConfig(host.trim(), port, parseLogLevel(levelText),
-                resolveLogFile(userHome, fileText), parseLogFormat(formatText));
+                resolveFile(userHome, fileText, "log.file"), parseLogFormat(formatText),
+                parseBoolean(traceEnabledText, "trace.enabled"), resolveFile(userHome, traceFileText, "trace.file"),
+                parseBoolean(tracePayloadText, "trace.include-llm-payload"));
     }
 
     /** 把用户输入统一成枚举；兼容常见的 WARNING 写法。 */
@@ -106,9 +126,9 @@ public final class ConfigLoader {
     }
 
     /** Java 不会自动展开 ~，因此显式把它解析到当前用户目录。 */
-    private static Path resolveLogFile(Path userHome, String value) {
+    private static Path resolveFile(Path userHome, String value, String name) {
         if (value == null || value.isBlank()) {
-            throw new ConfigException("log.file 不能为空");
+            throw new ConfigException(name + " 不能为空");
         }
         String path = value.trim();
         try {
@@ -120,7 +140,13 @@ public final class ConfigLoader {
             }
             return Path.of(path);
         } catch (InvalidPathException e) {
-            throw new ConfigException("log.file 不是有效路径", e);
+            throw new ConfigException(name + " 不是有效路径", e);
         }
+    }
+
+    private static boolean parseBoolean(String value, String name) {
+        if (value != null && "true".equalsIgnoreCase(value.trim())) return true;
+        if (value != null && "false".equalsIgnoreCase(value.trim())) return false;
+        throw new ConfigException(name + " 必须是 true 或 false");
     }
 }

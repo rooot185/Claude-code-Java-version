@@ -56,6 +56,14 @@ public final class RoootCli {
             out.println("RoootClaude " + RoootVersion.VERSION);
             return 0;
         }
+        if (args.length >= 1 && "trace".equals(args[0])) {
+            try {
+                return TraceCommand.run(args, ConfigLoader.load(), out, err);
+            } catch (ConfigException e) {
+                err.println("error: " + e.getMessage());
+                return 1;
+            }
+        }
         if (args.length == 1 && "ping".equals(args[0])) {
             try {
                 return ping(ConfigLoader.load(), out, err);
@@ -76,7 +84,8 @@ public final class RoootCli {
                 && !args[2].isBlank()) {
             return runAgent(args[2], out, err);
         }
-        err.println("Usage: rooot ping | rooot --version | rooot core start|status|stop | rooot run --goal \"<目标>\"");
+        err.println("Usage: rooot ping | rooot --version | rooot core start|status|stop | "
+                + "rooot run --goal \"<目标>\" | rooot trace [run_id] [--layer <层>] [--direction <方向>] [--raw] [--follow]");
         return 1;
     }
 

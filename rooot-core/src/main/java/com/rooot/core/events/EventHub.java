@@ -46,7 +46,9 @@ public final class EventHub {
             Map<String, Object> data = event.toMap();
             trace.emit(TraceRecord.of("CORE", "event", "event", event.runId(), null, null, data));
             String frame = JsonCodec.write(EventPushEnvelope.of(data));
-            subscriptions.removeIf(sub -> sub.matches(event.type(), event.runId())
+            Object session = event.fields().get("session_id");
+            String sessionId = session instanceof String value ? value : null;
+            subscriptions.removeIf(sub -> sub.matches(event.type(), event.runId(), sessionId)
                     && !sub.connection().send(frame));
         }
     }
@@ -68,8 +70,9 @@ public final class EventHub {
             topics.add(glob(topic.stringValue()));
         }
         String scope = optionalText(params, "scope", "global");
-        if (!scope.equals("global") && (!scope.startsWith("run:")
-                || !AgentRunner.isValidRunId(scope.substring(4)))) {
+        boolean validRun = scope.startsWith("run:") && AgentRunner.isValidRunId(scope.substring(4));
+        boolean validSession = scope.startsWith("session:") && scope.substring(8).matches("sess-[0-9a-f]{12}");
+        if (!scope.equals("global") && !validRun && !validSession) {
             throw new InvalidParamsException("scope 无效");
         }
         String replayId = optionalText(params, "replay_from_run", null);
@@ -121,7 +124,9 @@ public final class EventHub {
                         continue;
                     }
                     JsonNode type = event.get("type");
-                    if (type != null && type.isString() && subscription.matches(type.stringValue(), runId)) {
+                    JsonNode session = event.get("session_id");
+                    String sessionId = session != null && session.isString() ? session.stringValue() : null;
+                    if (type != null && type.isString() && subscription.matches(type.stringValue(), runId, sessionId)) {
                         if (!subscription.connection().send(JsonCodec.write(EventPushEnvelope.of(event)))) {
                             throw new RpcException(-32003, "客户端无法接收回放事件");
                         }
@@ -190,9 +195,10 @@ public final class EventHub {
     }
 
     private record Subscription(String id, RpcDispatcher.Connection connection, List<Pattern> topics, String scope) {
-        boolean matches(String type, String runId) {
-            boolean matchingRun = scope.equals("global") || scope.equals("run:" + runId);
-            return matchingRun && topics.stream().anyMatch(topic -> topic.matcher(type).matches());
+        boolean matches(String type, String runId, String sessionId) {
+            boolean matchingScope = scope.equals("global") || scope.equals("run:" + runId)
+                    || scope.equals("session:" + sessionId);
+            return matchingScope && topics.stream().anyMatch(topic -> topic.matcher(type).matches());
         }
     }
 }

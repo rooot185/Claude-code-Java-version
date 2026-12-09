@@ -145,7 +145,13 @@ public final class SocketServer implements SmartLifecycle {
                 if (frame == null) {
                     return;
                 }
-                connection.send(dispatcher.dispatch(frame, connection));
+                if (isLongSessionRequest(frame)) {
+                    // 该 RPC 要等模型整轮结束；交给独立线程，读循环才能继续接收同连接的其他请求。
+                    ClientConnection target = connection;
+                    workers.submit(() -> target.send(dispatcher.dispatch(frame, target)));
+                } else {
+                    connection.send(dispatcher.dispatch(frame, connection));
+                }
             }
         } catch (IOException e) {
             if (running) {
@@ -157,6 +163,17 @@ public final class SocketServer implements SmartLifecycle {
                 connection.close();
             }
             clients.remove(client);
+        }
+    }
+
+    private static boolean isLongSessionRequest(String frame) {
+        try {
+            var root = JsonCodec.readTree(frame);
+            var method = root == null ? null : root.get("method");
+            return method != null && method.isString() && method.stringValue().equals("session.send_message");
+        } catch (RuntimeException e) {
+            // 非法消息仍交给分发器，统一返回标准 JSON-RPC 错误。
+            return false;
         }
     }
 

@@ -4,6 +4,8 @@ import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.event.EventBus;
 import com.rooot.agent.event.EventWriter;
 import com.rooot.agent.llm.LanguageModel;
+import com.rooot.agent.session.SessionStore;
+import com.rooot.agent.tool.NoteSaveTool;
 import com.rooot.agent.tool.ReadFileTool;
 import com.rooot.agent.tool.WriteFileTool;
 import com.rooot.agent.tool.ListDirTool;
@@ -61,6 +63,11 @@ public final class AgentRunner {
 
     /** Core 需要先返回运行 ID，因此允许调用方预先生成并传入。 */
     public Result run(String goal, String runId) throws IOException {
+        return run(goal, runId, null, null);
+    }
+
+    /** 会话模式沿用每次 run 的事件目录，但复用同一份 thread 和 notes。 */
+    public Result run(String goal, String runId, SessionStore store, String sessionId) throws IOException {
         if (goal == null || goal.isBlank()) {
             throw new IllegalArgumentException("goal 不能为空");
         }
@@ -85,19 +92,26 @@ public final class AgentRunner {
         registry.register(new ListDirTool(workingDirectory));
         registry.register(new BashTool(workingDirectory));
         TaskTools.register(registry, new TaskManager(runDirectory));
+        if (store != null) registry.register(new NoteSaveTool(store));
         EventBus bus = new EventBus();
         try (EventWriter writer = new EventWriter(eventsPath, error)) {
             bus.subscribe(event -> {
                 synchronized (publicationLock) {
                     // 顺序不能交换：回放只能看到已经写完的一整行。
-                    writer.accept(event);
-                    listener.accept(event);
+                    AgentEvent published = event;
+                    if (sessionId != null) {
+                        Map<String, Object> fields = new LinkedHashMap<>(event.fields());
+                        fields.put("session_id", sessionId);
+                        published = new AgentEvent(event.type(), event.runId(), event.timestamp(), fields);
+                    }
+                    writer.accept(published);
+                    listener.accept(published);
                 }
             });
             bus.publish(AgentEvent.of("run.started", runId, Map.of("goal", goal)));
             AgentLoop.Outcome outcome;
             try {
-                outcome = new AgentLoop(model, modelName, registry, bus, runId, maxSteps).run(goal);
+                outcome = new AgentLoop(model, modelName, registry, bus, runId, maxSteps).run(goal, store);
             } catch (RuntimeException e) {
                 // 不把底层异常内容直接写到事件文件，避免意外记录认证信息。
                 outcome = new AgentLoop.Outcome("failed", "internal_error", 0);

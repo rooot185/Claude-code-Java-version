@@ -1,4 +1,4 @@
-# Rooot 线路协议（S2）
+# Rooot 线路协议（S4）
 
 > 此文件由协议模型和生成器生成，请运行生成命令更新。
 
@@ -28,10 +28,15 @@
 {"kind":"event","event":{"type":"run.started","run_id":"20261208-120000-abcdef01"}}
 ```
 
-## S2 命令
+## 运行、会话和订阅命令
 
-- `agent.run` 参数为 `goal` 和客户端绝对工作目录 `workspace`，返回 `run_id`；同一时刻只运行一个任务。
-- `event.subscribe` 使用 `topics`（支持 `*`、`?`）和 `scope`（`global` 或 `run:<run_id>`）筛选事件。
+- `agent.run` 参数为 `goal` 和客户端绝对工作目录 `workspace`，立即返回 `run_id` 和 `session_id`；一次性会话结束后自动关闭。
+- `session.create` 接收绝对路径 `workspace` 和可选 `title`，返回 `session_id`、`status`。
+- `session.send_message` 接收 `session_id`、`content`，等本轮完成后返回 `run_id`；等待期间仍推送事件。不同会话可并行，同一会话忙时拒绝新消息。
+- `session.get_history` 接收 `session_id`，返回 `messages`；历史超过单条响应大小时返回 -32013，完整文件仍在本地。
+- `session.close` 接收 `session_id`，返回 `status`；Core 重启后 S4 暂不恢复旧会话。
+- `event.subscribe` 使用 `topics`（支持 `*`、`?`）和 `scope`（`global`、`run:<run_id>` 或 `session:<session_id>`）筛选事件。
+- 会话事件包括 `session.created`、`session.message_received`、`session.resumed`、`session.waiting_for_input` 和 `session.closed`；关联事件包含 `session_id`。
 - 指定 `replay_from_run` 时还需提供原项目 `workspace`；从文件开头回放后继续实时订阅。
 - 历史回放与实时订阅的切换在连接正常、事件已落盘时不会遗漏；断线后从头回放可能重复。
 
@@ -44,9 +49,12 @@
 | -32601 | 方法不存在 |
 | -32602 | 方法参数无效 |
 | -32603 | 处理函数内部错误 |
-| -32001 | 已有任务正在运行 |
 | -32002 | 模型配置无效或缺少密钥 |
 | -32003 | 运行记录或 Core 状态错误 |
+| -32010 | 会话不存在 |
+| -32011 | 会话已关闭 |
+| -32012 | 同一会话正在处理消息 |
+| -32013 | 会话历史超过单条响应上限 |
 
 ## 协议模型及 JSON Schema
 
@@ -163,9 +171,12 @@ Schema 描述数据结构；运行时仍会独立验证输入。
   "properties" : {
     "run_id" : {
       "type" : "string"
+    },
+    "session_id" : {
+      "type" : "string"
     }
   },
-  "required" : [ "run_id" ]
+  "required" : [ "run_id", "session_id" ]
 }
 ```
 
@@ -181,7 +192,7 @@ Schema 描述数据结构；运行时仍会独立验证输入。
     },
     "scope" : {
       "type" : "string",
-      "description" : "global 或 run:<run_id>"
+      "description" : "global、run:<run_id> 或 session:<session_id>"
     },
     "topics" : {
       "type" : "array",

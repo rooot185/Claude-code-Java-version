@@ -7,24 +7,32 @@ import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.llm.SpringAiLanguageModel;
 import com.rooot.agent.llm.TracingLanguageModel;
-import com.rooot.common.trace.TraceSink;
+import com.rooot.agent.session.SessionStore;
 import com.rooot.common.config.ConfigException;
+import com.rooot.common.protocol.JsonCodec;
+import com.rooot.common.trace.TraceSink;
 import com.rooot.core.events.EventHub;
 import com.rooot.core.rpc.InvalidParamsException;
 import com.rooot.core.rpc.RpcException;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import tools.jackson.databind.JsonNode;
 
-/** 接收一次运行请求，维护“同一时间只运行一个 Agent”的状态。 */
+/** 管理会话与 run：不同会话可并行，同一会话用自己的锁保护状态。 */
 public final class AgentService implements AutoCloseable {
     private final EventHub hub;
     private final Supplier<AgentConfig> configuration;
@@ -32,95 +40,236 @@ public final class AgentService implements AutoCloseable {
     private final TraceSink trace;
     private final boolean traceEnabled;
     private final boolean includePayload;
-    private final AtomicReference<String> activeRun = new AtomicReference<>();
+    private final Path sessionsRoot;
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
     public AgentService(EventHub hub) {
-        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, TraceSink.NONE, false, false);
+        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, TraceSink.NONE, false, false, defaultRoot());
     }
-
     public AgentService(EventHub hub, TraceSink trace, boolean traceEnabled, boolean includePayload) {
-        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, trace, traceEnabled, includePayload);
+        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, trace, traceEnabled, includePayload, defaultRoot());
     }
-
-    /** 注入模型和配置便于隔离测试；生产环境不在客户端传递密钥。 */
-    public AgentService(EventHub hub, Supplier<AgentConfig> configuration,
-                        Function<AgentConfig, LanguageModel> models) {
-        this(hub, configuration, models, TraceSink.NONE, false, false);
+    public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models) {
+        this(hub, configuration, models, TraceSink.NONE, false, false, defaultRoot());
     }
-
-    public AgentService(EventHub hub, Supplier<AgentConfig> configuration,
-                        Function<AgentConfig, LanguageModel> models, TraceSink trace,
-                        boolean traceEnabled, boolean includePayload) {
+    public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models,
+                        TraceSink trace, boolean traceEnabled, boolean includePayload) {
+        this(hub, configuration, models, trace, traceEnabled, includePayload, defaultRoot());
+    }
+    /** 测试可注入临时目录、模型和配置，不接触真实用户数据。 */
+    public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models,
+                        TraceSink trace, boolean traceEnabled, boolean includePayload, Path sessionsRoot) {
         this.hub = hub;
         this.configuration = configuration;
         this.models = models;
         this.trace = trace;
         this.traceEnabled = traceEnabled;
         this.includePayload = includePayload;
+        this.sessionsRoot = sessionsRoot.toAbsolutePath().normalize();
     }
 
+    private static Path defaultRoot() {
+        String override = System.getenv("ROOOT_SESSIONS_DIR");
+        return override == null || override.isBlank()
+                ? Path.of(System.getProperty("user.home"), ".rooot", "sessions") : Path.of(override);
+    }
+
+    public Map<String, Object> create(JsonNode params) {
+        requireObject(params);
+        Path workspace = EventHub.checkedWorkspace(EventHub.requiredText(params, "workspace"));
+        String title = optionalText(params, "title", "");
+        Session session = createSession(workspace, "chat", title);
+        return Map.of("session_id", session.id, "status", session.status);
+    }
+
+    /** 兼容 S2：立即返回 run ID；内部为这次运行创建用完即关闭的会话。 */
     public Map<String, Object> start(JsonNode params) {
-        if (params == null || !params.isObject()) {
-            throw new InvalidParamsException("需要运行参数");
-        }
+        requireObject(params);
         String goal = EventHub.requiredText(params, "goal");
         Path workspace = EventHub.checkedWorkspace(EventHub.requiredText(params, "workspace"));
-        String runId = AgentRunner.newRunId();
-        if (!activeRun.compareAndSet(null, runId)) {
-            throw new RpcException(-32001, "已有任务正在运行");
-        }
+        AgentConfig config = loadConfig();
+        Session session = createSession(workspace, "one_shot", "");
+        String runId = begin(session, goal);
         try {
-            // 每次 run 读取用户文件；System.getenv() 是 Core 进程启动时继承的环境。
-            AgentConfig config = configuration.get();
-            workers.submit(() -> execute(goal, workspace, runId, config));
-            return Map.of("run_id", runId);
-        } catch (ConfigException e) {
-            activeRun.compareAndSet(runId, null);
-            throw new RpcException(-32002, e.getMessage());
+            workers.submit(() -> execute(session, goal, runId, config));
         } catch (RejectedExecutionException e) {
-            activeRun.compareAndSet(runId, null);
+            finish(session, runId);
             throw new RpcException(-32003, "Core 正在关闭");
+        }
+        return Map.of("run_id", runId, "session_id", session.id);
+    }
+
+    /** 这个 RPC 等待本轮完成；SocketServer 让它在独立虚拟线程中执行。 */
+    public Map<String, Object> send(JsonNode params) {
+        requireObject(params);
+        Session session = lookup(EventHub.requiredText(params, "session_id"));
+        String content = EventHub.requiredText(params, "content");
+        String runId = begin(session, content);
+        AgentConfig config;
+        try {
+            config = loadConfig();
         } catch (RuntimeException e) {
-            activeRun.compareAndSet(runId, null);
+            finish(session, runId);
             throw e;
+        }
+        execute(session, content, runId, config);
+        return Map.of("run_id", runId);
+    }
+
+    public Map<String, Object> history(JsonNode params) {
+        requireObject(params);
+        Session session = lookup(EventHub.requiredText(params, "session_id"));
+        synchronized (session) {
+            if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
+            try {
+                List<Map<String, Object>> messages = session.store.load().stream().map(SessionStore::encode).toList();
+                // 客户端对单行有 1 MiB 限制；保留原始文件并返回明确错误，不能静默断线。
+                if (JsonCodec.write(messages).length() > 900_000) throw new RpcException(-32013, "会话历史过长，请查看 thread.jsonl");
+                return Map.of("messages", messages);
+            } catch (IOException e) {
+                throw new RpcException(-32003, "无法读取会话历史");
+            }
         }
     }
 
-    private void execute(String goal, Path workspace, String runId, AgentConfig config) {
+    public Map<String, Object> closeSession(JsonNode params) {
+        requireObject(params);
+        Session session = lookup(EventHub.requiredText(params, "session_id"));
+        synchronized (session) {
+            if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
+            if (!session.status.equals("closed")) {
+                session.status = "closed";
+                save(session);
+                publish("session.closed", session, null, Map.of());
+            }
+            return Map.of("status", "closed");
+        }
+    }
+
+    private Session createSession(Path workspace, String mode, String title) {
+        String id = "sess-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        try {
+            Session session = new Session(id, workspace, mode, title, new SessionStore(sessionsRoot.resolve(id)));
+            save(session);
+            sessions.put(id, session);
+            publish("session.created", session, null, Map.of("mode", mode));
+            return session;
+        } catch (IOException e) {
+            throw new RpcException(-32003, "无法创建会话目录");
+        }
+    }
+
+    /** 先在锁内占用会话，再启动模型；第二个请求不会进入模型或排队修改历史。 */
+    private String begin(Session session, String content) {
+        synchronized (session) {
+            if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
+            if (session.status.equals("closed")) throw new RpcException(-32011, "会话已关闭");
+            boolean resumed = session.status.equals("waiting_for_input");
+            session.busy = true;
+            session.status = "active";
+            if (session.title.isBlank()) session.title = content.substring(0, Math.min(content.length(), 40));
+            String runId = AgentRunner.newRunId();
+            session.runs.add(runId);
+            try {
+                save(session);
+            } catch (RuntimeException e) {
+                session.busy = false;
+                throw e;
+            }
+            if (resumed) publish("session.resumed", session, runId, Map.of());
+            publish("session.message_received", session, runId, Map.of("content", content));
+            return runId;
+        }
+    }
+
+    private void execute(Session session, String goal, String runId, AgentConfig config) {
         AtomicBoolean finished = new AtomicBoolean();
         try (LanguageModel actual = models.apply(config)) {
             LanguageModel model = traceEnabled ? new TracingLanguageModel(actual, trace, runId, includePayload) : actual;
-            AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), workspace, event -> {
-                if (event.type().equals("run.finished")) {
-                    finished.set(true);
-                    // 完成事件发出后，新任务可以启动；CAS 防止旧任务清理新的运行状态。
-                    activeRun.compareAndSet(runId, null);
-                }
+            AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), session.workspace, event -> {
+                if (event.type().equals("run.finished")) finished.set(true);
                 hub.publish(event);
             }, System.err, hub.publicationLock());
-            runner.run(goal, runId);
+            runner.run(goal, runId, session.store, session.id);
         } catch (Exception e) {
-            // 不把第三方异常写入日志或事件，异常文本可能含 API Key。
-            activeRun.compareAndSet(runId, null);
-            if (!finished.get()) {
-                synchronized (hub.publicationLock()) {
-                    hub.publish(AgentEvent.of("run.finished", runId,
-                            Map.of("status", "failed", "reason", "internal_error", "steps", 0)));
-                }
-            }
+            // 第三方异常可能含凭据；事件只发送稳定错误原因。
+            if (!finished.get()) publish("run.finished", session, runId,
+                    Map.of("status", "failed", "reason", "internal_error", "steps", 0));
         } finally {
-            activeRun.compareAndSet(runId, null);
+            finish(session, runId);
         }
     }
 
-    @Override
-    public void close() {
-        workers.shutdownNow();
+    private void finish(Session session, String runId) {
+        synchronized (session) {
+            session.busy = false;
+            session.status = session.mode.equals("one_shot") ? "closed" : "waiting_for_input";
+            try {
+                save(session);
+            } catch (RuntimeException e) {
+                System.err.println("无法更新会话状态");
+            }
+            publish(session.status.equals("closed") ? "session.closed" : "session.waiting_for_input",
+                    session, runId, Map.of("last_run_id", runId));
+        }
+    }
+
+    private void publish(String type, Session session, String runId, Map<String, Object> fields) {
+        Map<String, Object> data = new LinkedHashMap<>(fields);
+        data.put("session_id", session.id);
+        hub.publish(AgentEvent.of(type, runId, data));
+    }
+
+    private void save(Session session) {
         try {
-            workers.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            session.store.saveMeta(Map.of("session_id", session.id, "workspace", session.workspace.toString(),
+                    "mode", session.mode, "status", session.status, "title", session.title,
+                    "created_at", session.createdAt, "updated_at", Instant.now().toString(),
+                    "run_ids", List.copyOf(session.runs)));
+        } catch (IOException e) {
+            throw new RpcException(-32003, "无法保存会话状态");
+        }
+    }
+
+    private Session lookup(String id) {
+        if (!id.matches("sess-[0-9a-f]{12}")) throw new InvalidParamsException("会话 ID 无效");
+        Session session = sessions.get(id);
+        if (session == null) throw new RpcException(-32010, "会话不存在");
+        return session;
+    }
+    private AgentConfig loadConfig() {
+        try { return configuration.get(); }
+        catch (ConfigException e) { throw new RpcException(-32002, e.getMessage()); }
+    }
+    private static void requireObject(JsonNode params) {
+        if (params == null || !params.isObject()) throw new InvalidParamsException("需要参数对象");
+    }
+    private static String optionalText(JsonNode params, String name, String fallback) {
+        JsonNode node = params.get(name);
+        if (node == null || node.isNull()) return fallback;
+        if (!node.isString()) throw new InvalidParamsException(name + " 必须是字符串");
+        return node.stringValue();
+    }
+
+    @Override public void close() {
+        workers.shutdownNow();
+        try { workers.awaitTermination(5, TimeUnit.SECONDS); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    private static final class Session {
+        final String id;
+        final Path workspace;
+        final String mode;
+        final SessionStore store;
+        final String createdAt = Instant.now().toString();
+        final List<String> runs = new ArrayList<>();
+        String title;
+        String status = "active";
+        boolean busy;
+        Session(String id, Path workspace, String mode, String title, SessionStore store) {
+            this.id = id; this.workspace = workspace; this.mode = mode; this.title = title; this.store = store;
         }
     }
 }

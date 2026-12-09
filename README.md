@@ -1,8 +1,8 @@
 # RoootClaude
 
-RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S3：追踪与自主规划**。
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S4：多轮会话与记忆**。
 
-S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史；S3 增加跨层追踪、任务规划和执行工具。
+S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史；S3 增加跨层追踪、任务规划和执行工具；S4 增加多轮会话、历史和会话笔记。
 
 ## 从一次 ping 看架构
 
@@ -22,7 +22,7 @@ rooot-cli 解析响应并展示 pong、服务版本、运行时长和往返耗�
 | `rooot-agent` | Agent 循环、DeepSeek 接入、工具和事件 | `AgentRunner`、`AgentLoop`、`ReadFileTool` |
 | `rooot-core` | 后台进程，负责运行 Agent、处理请求、广播与回放事件 | `AgentService`、`SocketServer`、`EventHub` |
 | `rooot-cli` | 用户输入命令的独立客户端 | `RoootCli` |
-| `rooot-tui` | 观察事件的独立终端界面 | `RoootTui`、`TuiState` |
+| `rooot-tui` | 多轮输入和事件展示的独立终端界面 | `RoootTui`、`TuiState` |
 
 Core 的一个普通线程负责等待新连接，客户端连接由 Java 21 的虚拟线程处理。普通线程保证后台进程可以持续运行；虚拟线程让每个连接可以按顺序读写，同时不阻塞其他连接。
 
@@ -76,7 +76,13 @@ pong server=0.0.1 uptime=1234ms latency=10ms
 .\rooot-tui.cmd
 ```
 
-再发起一次 Agent 任务。`run` 需要 Core 已启动：
+这会创建自己的会话。按 `i` 输入问题并按 Enter 发送；按 `Esc` 返回浏览模式。输入模式下 `Ctrl+O` 换行、`Ctrl+Q` 退出。也可以用普通命令行进行多轮对话：
+
+```powershell
+.\rooot.cmd chat
+```
+
+输入 `/exit` 或 `/quit` 结束 chat。要观察其他客户端的事件，可以在另一个终端执行 `.\rooot-tui.cmd --observe`。然后发起一次 Agent 任务；`run` 需要 Core 已启动：
 
 ```powershell
 .\rooot.cmd run --goal "请读取 README.md 并用三句话介绍这个项目"
@@ -84,13 +90,15 @@ pong server=0.0.1 uptime=1234ms latency=10ms
 
 终端显示模型文本和工具调用，运行记录写入当前工作目录下的 `runs/<run_id>/events.jsonl`。文件读取只接受相对于当前工作目录的路径；读取到的内容会发送给 DeepSeek。改变当前目录后，可以通过启动脚本的绝对路径运行其他项目，例如 `& 'E:\path\to\RoootClaude\rooot.cmd' run --goal "..."`。
 
-TUI 中可使用方向键或 PageUp/PageDown 滚动，按 Tab 或 Shift+Tab 选择工具，按 Enter 展开或折叠详情，按 `q` 退出；支持鼠标的终端也可以点击工具行。CLI 输出的 `[run]` 后面是运行 ID；要回放其他项目中的记录，可执行：
+TUI 浏览模式可使用方向键或 PageUp/PageDown 滚动，按 Tab 或 Shift+Tab 选择工具，按 Enter 展开或折叠详情，按 `q` 退出；支持鼠标的终端也可以点击工具行。CLI 输出的 `[run]` 后面是运行 ID；要回放其他项目中的记录，可执行：
 
 ```powershell
 .\rooot-tui.cmd --replay '<run_id>' --workspace 'E:\path\to\your-project'
 ```
 
 不指定 `--workspace` 时，回放从启动 TUI 的当前目录查找。断线后从头回放可能再次显示之前看过的事件。`.cmd` 会在正常退出时恢复原控制台代码页；也可以在 UTF-8 的交互终端直接使用 JAR。
+
+每个会话的 `meta.json`、`thread.jsonl` 和 `notes.md` 位于 `~/.rooot/sessions/<session_id>/`，运行事件仍在工作目录的 `runs/` 下。这些文件可能包含对话和工具结果。S4 不截断会话历史，Core 重启后文件仍在，但暂不能继续旧会话。详见 [S4 学习笔记](docs/s4-guide.md)。
 
 复杂目标可以由模型自行拆成任务，任务文件存放在发起运行的目录下 `runs/<run_id>/.tasks/`。`write_file` 会创建或覆盖文件；`bash` 使用当前用户权限运行命令，并不是沙箱，命令可以访问工作目录以外的文件。
 

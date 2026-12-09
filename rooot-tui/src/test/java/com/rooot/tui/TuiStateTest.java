@@ -61,9 +61,10 @@ class TuiStateTest {
         TuiState state = new TuiState();
         state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\"Hello\"}"));
         state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\" world **原文**\"}"));
+        assertTrue(state.view(20).lines().contains("Hello world **原文**"));
         state.event(JsonCodec.readTree("{\"type\":\"step.started\",\"step\":2}"));
         state.event(JsonCodec.readTree("{\"type\":\"llm.token\",\"token\":\"第二块\"}"));
-        assertTrue(state.view(20).lines().contains("Hello world **原文**"));
+        assertTrue(state.view(20).lines().contains("Hello world 原文"));
         assertTrue(state.view(20).lines().contains("第二块"));
 
         state.event(JsonCodec.readTree("{\"type\":\"tool.call_started\",\"run_id\":\"r\","

@@ -57,7 +57,7 @@ class TraceIntegrationTest {
         };
         AgentService agent = new AgentService(hub,
                 () -> new AgentConfig("fake-api-key", "fake-model", "https://example.invalid", 8),
-                ignored -> model, trace, true, true);
+                ignored -> model, trace, true, true, temp.resolve("sessions"));
         dispatcher.register("agent.run", agent::start);
         dispatcher.registerConnected("event.subscribe", hub::subscribe);
         SocketServer server = new SocketServer("127.0.0.1", 0, dispatcher, hub::unsubscribe, trace);

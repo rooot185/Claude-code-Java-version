@@ -15,12 +15,24 @@ final class TuiState {
     private static final int MAX_TOKEN_CHARS = 1024 * 1024;
     private final List<Block> blocks = new ArrayList<>();
     private final Map<String, Block> pendingTools = new LinkedHashMap<>();
-    private Block currentLlm;
+    // 全局观察时多个 run 可交错输出，按 run 分别累积，不能把不同回答拼到一起。
+    private final Map<String, Block> currentLlm = new LinkedHashMap<>();
+    private boolean observing;
     private String selectedTool = "";
     private String status = "正在连接 Core…";
     private int scrollOffset;
     private boolean revealSelection;
-    private View lastView = new View("", List.of(), List.of());
+    private View lastView = new View("", List.of(), List.of(), List.of());
+
+    synchronized void observing(boolean value) { observing = value; }
+
+    synchronized void clearConversation() {
+        blocks.clear();
+        pendingTools.clear();
+        currentLlm.clear();
+        selectedTool = "";
+        scrollOffset = 0;
+    }
 
     synchronized void status(String value) {
         status = value;
@@ -28,23 +40,31 @@ final class TuiState {
 
     synchronized void event(JsonNode event) {
         String type = text(event, "type");
+        String runId = text(event, "run_id");
         if ("llm.token".equals(type)) {
-            if (currentLlm == null || currentLlm.text.length() >= MAX_TOKEN_CHARS) {
-                currentLlm = Block.text("");
-                add(currentLlm);
+            Block current = currentLlm.get(runId);
+            if (current == null || current.text.length() >= MAX_TOKEN_CHARS) {
+                if (observing && !runId.isEmpty()) addText("  [run " + runId + "]");
+                current = Block.text("");
+                currentLlm.put(runId, current);
+                add(current);
             }
-            currentLlm.text.append(text(event, "token"));
+            current.text.append(text(event, "token"));
             return;
         }
-        // 非 token 事件表示当前连续文本结束；下次模型输出会创建新的块。
-        currentLlm = null;
+        // 本 run 的非 token 事件表示流结束，此时才把 Markdown 原文转换为显示样式。
+        Block complete = currentLlm.remove(runId);
+        if (complete != null) complete.markdown = MarkdownRenderer.render(complete.text.toString());
         switch (type) {
             case "run.started" -> addText("▶ run " + text(event, "run_id") + "  " + text(event, "goal"));
             case "step.started" -> addText("  step " + text(event, "step") + " planning…");
             case "step.finished" -> addText("  step " + text(event, "step") + " done");
             case "tool.call_started" -> {
                 String key = toolKey(event);
-                Block block = Block.tool(key, text(event, "tool_name"), text(event, "params"));
+                String name = text(event, "tool_name");
+                // 全局观察时不同 run 的工具事件也可能交错，摘要应能看出来源。
+                if (observing && !runId.isEmpty()) name += " [" + runId + "]";
+                Block block = Block.tool(key, name, text(event, "params"));
                 pendingTools.put(key, block);
                 add(block);
                 if (selectedTool.isEmpty()) selectedTool = key;
@@ -58,7 +78,8 @@ final class TuiState {
                     block.elapsed = text(event, "elapsed_ms");
                 }
             }
-            case "run.finished" -> addText("■ run " + text(event, "status") + "  " + text(event, "steps") + " steps");
+            case "run.finished" -> addText("■ run " + (observing ? runId + " " : "")
+                    + text(event, "status") + "  " + text(event, "steps") + " steps");
             case "llm.usage" -> addText("  usage in=" + text(event, "input_tokens") + " out=" + text(event, "output_tokens"));
             case "log.line" -> addText(text(event, "level") + " " + text(event, "message"));
             default -> { }
@@ -126,11 +147,13 @@ final class TuiState {
         }
         List<String> lines = new ArrayList<>();
         List<String> ids = new ArrayList<>();
+        List<List<MarkdownRenderer.Segment>> styles = new ArrayList<>();
         for (Line line : all.subList(start, end)) {
             lines.add(line.text());
             ids.add(line.toolId());
+            styles.add(line.segments());
         }
-        lastView = new View(status, List.copyOf(lines), List.copyOf(ids));
+        lastView = new View(status, List.copyOf(lines), List.copyOf(ids), List.copyOf(styles));
         return lastView;
     }
 
@@ -138,7 +161,12 @@ final class TuiState {
         List<Line> result = new ArrayList<>();
         for (Block block : blocks) {
             if (!block.tool) {
-                addLines(result, block.text.toString(), "");
+                if (block.markdown == null) {
+                    addLines(result, block.text.toString(), "");
+                } else {
+                    for (MarkdownRenderer.Line line : block.markdown)
+                        result.add(new Line(line.text(), "", line.segments()));
+                }
                 continue;
             }
             String selected = block.id.equals(selectedTool) ? ">" : " ";
@@ -146,7 +174,7 @@ final class TuiState {
             String state = !block.finished ? "…" : block.failed ? "✗" : "✓";
             String params = preview(block.params, 70);
             result.add(new Line(selected + " " + disclosure + " tool " + block.name + " " + state
-                    + (block.elapsed.isEmpty() ? "" : " " + block.elapsed + "ms") + " " + params, block.id));
+                    + (block.elapsed.isEmpty() ? "" : " " + block.elapsed + "ms") + " " + params, block.id, List.of()));
             if (block.expanded) {
                 addLines(result, "    参数: " + block.params, block.id);
                 addLines(result, "    输出: " + block.output, block.id);
@@ -156,7 +184,7 @@ final class TuiState {
     }
 
     private static void addLines(List<Line> result, String text, String id) {
-        for (String line : text.split("\\R", -1)) result.add(new Line(line, id));
+        for (String line : text.split("\\R", -1)) result.add(new Line(line, id, List.of()));
     }
 
     private void addText(String value) { add(Block.text(value)); }
@@ -165,6 +193,7 @@ final class TuiState {
         blocks.add(block);
         if (blocks.size() > MAX_BLOCKS) {
             Block removed = blocks.removeFirst();
+            currentLlm.values().removeIf(candidate -> candidate == removed);
             if (removed.tool) pendingTools.remove(removed.id);
             if (removed.id.equals(selectedTool)) selectedTool = "";
         }
@@ -196,6 +225,7 @@ final class TuiState {
         boolean finished;
         boolean failed;
         boolean expanded;
+        List<MarkdownRenderer.Line> markdown;
 
         private Block(boolean tool, String id, String name, String params) {
             this.tool = tool;
@@ -215,6 +245,7 @@ final class TuiState {
         }
     }
 
-    private record Line(String text, String toolId) { }
-    record View(String status, List<String> lines, List<String> toolIds) { }
+    private record Line(String text, String toolId, List<MarkdownRenderer.Segment> segments) { }
+    record View(String status, List<String> lines, List<String> toolIds,
+                List<List<MarkdownRenderer.Segment>> styles) { }
 }

@@ -90,7 +90,8 @@ public final class SocketClient implements AutoCloseable {
                 writer.write('\n');
                 writer.flush();
             }
-            JsonNode envelope = response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            // 会话请求可能运行很久；null 表示只等待完成、断线或线程中断，不影响普通请求的 15 秒超时。
+            JsonNode envelope = timeout == null ? response.get() : response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
             JsonNode error = envelope.get("error");
             if (error != null && error.isObject()) {
                 JsonNode code = error.get("code");
@@ -113,6 +114,10 @@ public final class SocketClient implements AutoCloseable {
         } finally {
             pending.remove(id);
         }
+    }
+
+    public JsonNode callUntilComplete(String method, Map<String, Object> params) throws IOException {
+        return call(method, params, null);
     }
 
     private void readLoop() {

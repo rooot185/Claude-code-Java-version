@@ -96,6 +96,10 @@ public class RoootCoreApplication {
     SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher, EventHub hub, AgentService agent,
                               TraceWriter trace) {
         dispatcher.register("agent.run", agent::start);
+        dispatcher.register("session.create", agent::create);
+        dispatcher.register("session.send_message", agent::send);
+        dispatcher.register("session.get_history", agent::history);
+        dispatcher.register("session.close", agent::closeSession);
         dispatcher.registerConnected("event.subscribe", hub::subscribe);
         return new SocketServer(config.host(), config.port(), dispatcher, hub::unsubscribe, trace);
     }

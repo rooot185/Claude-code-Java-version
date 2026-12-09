@@ -3,9 +3,11 @@ package com.rooot.agent;
 import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.event.EventBus;
 import com.rooot.agent.llm.LanguageModel;
+import com.rooot.agent.session.SessionStore;
 import com.rooot.agent.tool.ToolInvoker;
 import com.rooot.agent.tool.ToolRegistry;
 import com.rooot.agent.tool.ToolResult;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -44,10 +46,22 @@ public final class AgentLoop {
         this.maxSteps = maxSteps;
     }
 
-    public Outcome run(String goal) {
+    public Outcome run(String goal) throws IOException {
+        return run(goal, null);
+    }
+
+    /** 每轮先恢复有效历史，再保存本轮输入；系统提示每次按当前笔记重新构造。 */
+    public Outcome run(String goal, SessionStore store) throws IOException {
         List<Message> history = new ArrayList<>();
-        history.add(new SystemMessage(SYSTEM_PROMPT));
-        history.add(new UserMessage(goal));
+        List<Message> previous = store == null ? List.of() : store.load();
+        String notes = store == null ? "" : store.notes();
+        String system = SYSTEM_PROMPT + (store == null ? "" :
+                " Remember important durable facts by calling note_save.\n\nSession notes:\n" + notes);
+        history.add(new SystemMessage(system));
+        history.addAll(previous);
+        UserMessage user = new UserMessage(goal);
+        if (store != null) store.append(user);
+        history.add(user);
         ToolInvoker invoker = new ToolInvoker(registry, bus, runId, Duration.ofSeconds(10));
 
         for (int step = 1; step <= maxSteps; step++) {
@@ -74,6 +88,7 @@ public final class AgentLoop {
 
             AssistantMessage assistant = response.message();
             // Anthropic 格式要求先记录 assistant 的 tool_use，再紧跟对应的 tool_result。
+            if (store != null) store.append(assistant);
             history.add(assistant);
             List<AssistantMessage.ToolCall> calls = assistant.getToolCalls();
             String reason = response.stopReason().toLowerCase(Locale.ROOT);
@@ -89,7 +104,9 @@ public final class AgentLoop {
                     }
                 }
                 // 同一轮的多个工具结果需要合并到一条工具结果消息中。
-                history.add(ToolResponseMessage.builder().responses(results).build());
+                ToolResponseMessage toolMessage = ToolResponseMessage.builder().responses(results).build();
+                if (store != null) store.append(toolMessage);
+                history.add(toolMessage);
             } else if (!calls.isEmpty() || reason.contains("tool_use")) {
                 return new Outcome("failed", "invalid_tool_response", step);
             }

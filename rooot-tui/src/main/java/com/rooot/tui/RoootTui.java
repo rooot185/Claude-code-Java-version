@@ -1,6 +1,8 @@
 package com.rooot.tui;
 
 import com.googlecode.lanterna.TerminalSize;
+import com.googlecode.lanterna.TerminalTextUtils;
+import com.googlecode.lanterna.SGR;
 import com.googlecode.lanterna.TextColor;
 import com.googlecode.lanterna.graphics.TextGraphics;
 import com.googlecode.lanterna.input.KeyStroke;
@@ -44,6 +46,7 @@ public final class RoootTui {
 
     static int run(String[] args, PrintStream error) {
         String replay = null;
+        boolean observe = false;
         Path workspace = Path.of("").toAbsolutePath().normalize();
         try {
             for (int i = 0; i < args.length; i++) {
@@ -51,13 +54,15 @@ public final class RoootTui {
                     replay = args[++i];
                 } else if ("--workspace".equals(args[i]) && i + 1 < args.length) {
                     workspace = Path.of(args[++i]).toAbsolutePath().normalize();
+                } else if ("--observe".equals(args[i])) {
+                    observe = true;
                 } else {
-                    error.println("Usage: rooot-tui [--replay <run_id>] [--workspace <目录>]");
+                    error.println("Usage: rooot-tui [--observe] [--replay <run_id>] [--workspace <目录>]");
                     return 1;
                 }
             }
             RoootConfig config = ConfigLoader.load();
-            show(config, replay, workspace);
+            show(config, replay, workspace, observe || replay != null);
             return 0;
         } catch (ConfigException | IllegalArgumentException e) {
             error.println("error: " + e.getMessage());
@@ -70,7 +75,7 @@ public final class RoootTui {
         return 1;
     }
 
-    private static void show(RoootConfig config, String replay, Path workspace)
+    private static void show(RoootConfig config, String replay, Path workspace, boolean observe)
             throws IOException, InterruptedException {
         TerminalBuilder builder = TerminalBuilder.builder().system(true).provider("jni");
         // Windows Terminal/ConPTY 支持 ANSI；测试宿主可能错误地把 TERM 设置为 dumb。
@@ -87,10 +92,15 @@ public final class RoootTui {
         JLineBridge bridge = new JLineBridge(terminal);
         TerminalScreen screen = new TerminalScreen(bridge);
         TuiState state = new TuiState();
+        state.observing(observe);
+        TuiInput input = new TuiInput();
         AtomicBoolean stopping = new AtomicBoolean();
+        AtomicBoolean busy = new AtomicBoolean();
         AtomicReference<SocketClient> current = new AtomicReference<>();
+        AtomicReference<String> currentSession = new AtomicReference<>();
+        AtomicReference<Thread> sending = new AtomicReference<>();
         Thread network = Thread.ofVirtual().name("rooot-tui-connection").unstarted(
-                () -> connectionLoop(config, replay, workspace, state, stopping, current));
+                () -> connectionLoop(config, replay, workspace, state, stopping, current, currentSession, observe));
         Terminal.SignalHandler oldResize = terminal.handle(Terminal.Signal.WINCH, signal -> bridge.resized());
         boolean started = false;
         try {
@@ -103,17 +113,20 @@ public final class RoootTui {
             TuiState.View previousView = null;
             int previousWidth = -1;
             int previousHeight = -1;
+            String previousFooter = null;
             while (true) {
                 screen.doResizeIfNecessary();
                 TerminalSize size = screen.getTerminalSize();
-                TuiState.View view = state.view(Math.max(0, size.getRows() - 1));
+                TuiState.View view = state.view(Math.max(0, size.getRows() - 2));
+                String footer = input.footer(busy.get(), !observe);
                 // 没有新事件或窗口变化时不反复清屏，避免终端闪烁和无意义的输出。
                 if (!view.equals(previousView) || size.getColumns() != previousWidth
-                        || size.getRows() != previousHeight) {
-                    render(screen, view);
+                        || size.getRows() != previousHeight || !footer.equals(previousFooter)) {
+                    render(screen, view, footer);
                     previousView = view;
                     previousWidth = size.getColumns();
                     previousHeight = size.getRows();
+                    previousFooter = footer;
                 }
                 KeyStroke key = screen.pollInput();
                 if (key != null) {
@@ -127,10 +140,27 @@ public final class RoootTui {
                         }
                         continue;
                     }
-                    if (key.getKeyType() == KeyType.EOF || (key.getCharacter() != null
-                            && (key.getCharacter() == 'q' || key.getCharacter() == 'Q'))) {
-                        break;
+                    TuiInput.Result action = input.key(key,
+                            !busy.get() && current.get() != null && currentSession.get() != null, !observe);
+                    if (action.quit()) break;
+                    if (action.content() != null) {
+                        SocketClient client = current.get();
+                        String session = currentSession.get();
+                        busy.set(true);
+                        Thread worker = Thread.ofVirtual().name("rooot-tui-send").unstarted(() -> {
+                            try {
+                                client.callUntilComplete("session.send_message",
+                                        Map.of("session_id", session, "content", action.content()));
+                            } catch (IOException e) {
+                                state.status("发送失败：" + e.getMessage());
+                            } finally {
+                                busy.set(false);
+                            }
+                        });
+                        sending.set(worker);
+                        worker.start();
                     }
+                    if (action.consumed()) continue;
                     switch (key.getKeyType()) {
                         case ArrowUp -> state.scroll(1);
                         case ArrowDown -> state.scroll(-1);
@@ -146,8 +176,19 @@ public final class RoootTui {
             }
         } finally {
             stopping.set(true);
+            // 正常退出时先等当前轮结束再关闭会话，确保 notes 与 thread 已写完。
+            Thread active = sending.get();
+            if (active != null) {
+                try { active.join(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
             SocketClient client = current.getAndSet(null);
             if (client != null) {
+                String session = currentSession.getAndSet(null);
+                if (session != null && !client.disconnected().isDone()) {
+                    try { client.call("session.close", Map.of("session_id", session)); }
+                    catch (IOException ignored) { /* Core 断开时无法继续关闭远端会话。 */ }
+                }
                 client.close();
             }
             network.interrupt();
@@ -169,20 +210,33 @@ public final class RoootTui {
 
     static void connectionLoop(RoootConfig config, String replay, Path workspace, TuiState state,
                                AtomicBoolean stopping, AtomicReference<SocketClient> current) {
+        connectionLoop(config, replay, workspace, state, stopping, current, new AtomicReference<>(), true);
+    }
+
+    static void connectionLoop(RoootConfig config, String replay, Path workspace, TuiState state,
+                               AtomicBoolean stopping, AtomicReference<SocketClient> current,
+                               AtomicReference<String> currentSession, boolean observe) {
         while (!stopping.get()) {
             state.status("连接 Core 中 " + config.address());
             try (SocketClient client = SocketClient.connect(config.host(), config.port())) {
                 current.set(client);
                 client.onEvent(state::event);
+                String session = null;
+                if (!observe) {
+                    state.clearConversation();
+                    session = client.call("session.create", Map.of("workspace", workspace.toString()))
+                            .get("session_id").stringValue();
+                }
                 Map<String, Object> params = new LinkedHashMap<>();
-                params.put("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "log.*"));
-                params.put("scope", "global");
+                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "log.*"));
+                params.put("scope", observe ? "global" : "session:" + session);
                 if (replay != null) {
                     params.put("replay_from_run", replay);
                     params.put("workspace", workspace.toString());
                 }
                 client.call("event.subscribe", params);
-                state.status("已连接 " + config.address() + "  |  ↑↓ 滚动  Tab 选工具  Enter 展开  q 退出");
+                currentSession.set(session);
+                state.status("已连接 " + config.address() + (session == null ? " | 全局观察" : " | " + session));
                 client.disconnected().get();
             } catch (SocketClient.RemoteRpcException e) {
                 state.status("订阅失败：" + e.getMessage());
@@ -192,6 +246,7 @@ public final class RoootTui {
                 Thread.currentThread().interrupt();
                 break;
             } finally {
+                currentSession.set(null);
                 current.set(null);
             }
             if (!stopping.get()) {
@@ -206,7 +261,7 @@ public final class RoootTui {
     }
 
     static void render(TerminalScreen screen, TuiState state) throws IOException {
-        render(screen, state.view(Math.max(0, screen.getTerminalSize().getRows() - 1)));
+        render(screen, state.view(Math.max(0, screen.getTerminalSize().getRows() - 2)), "");
     }
 
     /** Windows 终端可能发送单独的 CR；Lanterna 默认只把 LF 或 CR+NUL 识别成 Enter。 */
@@ -216,7 +271,7 @@ public final class RoootTui {
                 new BasicCharacterPattern(new KeyStroke(KeyType.Enter), '\r', '\n')));
     }
 
-    private static void render(TerminalScreen screen, TuiState.View view) throws IOException {
+    private static void render(TerminalScreen screen, TuiState.View view, String footer) throws IOException {
         TerminalSize size = screen.getTerminalSize();
         int width = size.getColumns();
         int height = size.getRows();
@@ -229,12 +284,27 @@ public final class RoootTui {
         graphics.setBackgroundColor(TextColor.ANSI.DEFAULT);
         graphics.setForegroundColor(TextColor.ANSI.DEFAULT);
         int row = 1;
-        for (String line : view.lines()) {
-            if (row >= height) {
+        for (int index = 0; index < view.lines().size(); index++) {
+            if (row >= height - 1) {
                 break;
             }
-            graphics.putString(0, row++, line);
+            List<MarkdownRenderer.Segment> segments = view.styles().get(index);
+            if (segments.isEmpty()) {
+                graphics.putString(0, row, view.lines().get(index));
+            } else {
+                int column = 0;
+                for (MarkdownRenderer.Segment segment : segments) {
+                    if (segment.bold()) graphics.enableModifiers(SGR.BOLD); else graphics.disableModifiers(SGR.BOLD);
+                    graphics.setForegroundColor(segment.code() ? TextColor.ANSI.CYAN : TextColor.ANSI.DEFAULT);
+                    graphics.putString(column, row, segment.text());
+                    column += TerminalTextUtils.getColumnWidth(segment.text());
+                }
+                graphics.disableModifiers(SGR.BOLD);
+                graphics.setForegroundColor(TextColor.ANSI.DEFAULT);
+            }
+            row++;
         }
+        if (height > 1) graphics.putString(0, height - 1, footer);
         screen.refresh();
     }
 

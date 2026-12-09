@@ -72,4 +72,51 @@ class SocketClientTest {
             serverTask.get(5, TimeUnit.SECONDS);
         }
     }
+
+    @Test
+    void longWaitEndsWhenConnectionClosesOrCallingThreadIsInterrupted() throws Exception {
+        try (ServerSocket server = new ServerSocket(0);
+             var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            CountDownLatch requestRead = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            var serverTask = executor.submit(() -> {
+                try (var peer = server.accept();
+                     var input = new BufferedReader(new InputStreamReader(peer.getInputStream(), StandardCharsets.UTF_8))) {
+                    input.readLine();
+                    requestRead.countDown();
+                    release.await(5, TimeUnit.SECONDS);
+                }
+                return null;
+            });
+            try (SocketClient client = SocketClient.connect("127.0.0.1", server.getLocalPort())) {
+                var observed = new java.util.concurrent.atomic.AtomicBoolean();
+                Thread waiting = Thread.ofVirtual().start(() -> {
+                    try { client.callUntilComplete("session.send_message", Map.of()); }
+                    catch (java.io.IOException e) { observed.set(Thread.currentThread().isInterrupted()); }
+                });
+                assertTrue(requestRead.await(5, TimeUnit.SECONDS));
+                waiting.interrupt();
+                waiting.join(5000);
+                assertTrue(observed.get());
+                assertTrue(!waiting.isAlive());
+            } finally {
+                release.countDown();
+            }
+            serverTask.get(5, TimeUnit.SECONDS);
+        }
+        try (ServerSocket server = new ServerSocket(0);
+             var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var serverTask = executor.submit(() -> {
+                try (var peer = server.accept();
+                     var input = new BufferedReader(new InputStreamReader(peer.getInputStream(), StandardCharsets.UTF_8))) {
+                    input.readLine();
+                }
+                return null;
+            });
+            try (SocketClient client = SocketClient.connect("127.0.0.1", server.getLocalPort())) {
+                assertThrows(java.io.IOException.class, () -> client.callUntilComplete("session.send_message", Map.of()));
+            }
+            serverTask.get(5, TimeUnit.SECONDS);
+        }
+    }
 }

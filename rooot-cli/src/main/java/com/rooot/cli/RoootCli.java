@@ -10,6 +10,7 @@ import com.rooot.common.transport.SocketClient;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintStream;
@@ -52,6 +53,10 @@ public final class RoootCli {
 
     /** 解析子命令；返回值就是进程退出码，0 表示成功。 */
     static int run(String[] args, PrintStream out, PrintStream err) {
+        return run(args, System.in, out, err);
+    }
+
+    static int run(String[] args, InputStream in, PrintStream out, PrintStream err) {
         if (args.length == 1 && "--version".equals(args[0])) {
             out.println("RoootClaude " + RoootVersion.VERSION);
             return 0;
@@ -84,8 +89,47 @@ public final class RoootCli {
                 && !args[2].isBlank()) {
             return runAgent(args[2], out, err);
         }
+        if (args.length == 1 && "chat".equals(args[0])) {
+            return chat(in, out, err);
+        }
         err.println("Usage: rooot ping | rooot --version | rooot core start|status|stop | "
-                + "rooot run --goal \"<目标>\" | rooot trace [run_id] [--layer <层>] [--direction <方向>] [--raw] [--follow]");
+                + "rooot run --goal \"<目标>\" | rooot chat | rooot trace [run_id] [--layer <层>] [--direction <方向>] [--raw] [--follow]");
+        return 1;
+    }
+
+    /** 一个 chat 只创建一个会话；等待同步 RPC 时，SocketClient 的读线程仍负责实时显示事件。 */
+    private static int chat(InputStream input, PrintStream out, PrintStream err) {
+        try {
+            RoootConfig config = ConfigLoader.load();
+            try (SocketClient client = SocketClient.connect(config.host(), config.port())) {
+                String workspace = Path.of("").toAbsolutePath().normalize().toString();
+                JsonNode created = client.call("session.create", Map.of("workspace", workspace));
+                String sessionId = StdoutPrinter.text(created, "session_id");
+                if (sessionId.isBlank()) throw new IOException("Core 未返回会话 ID");
+                try {
+                    StdoutPrinter printer = new StdoutPrinter(out, err);
+                    client.onEvent(printer);
+                    client.call("event.subscribe", Map.of("topics", List.of("*"), "scope", "session:" + sessionId));
+                    out.println("[session] " + sessionId + "（输入 /exit 或 Ctrl+Z 结束）");
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+                    while (true) {
+                        out.print("> ");
+                        out.flush();
+                        String line = reader.readLine();
+                        if (line == null || line.strip().equals("/exit") || line.strip().equals("/quit")) break;
+                        if (line.isBlank()) continue;
+                        client.callUntilComplete("session.send_message", Map.of("session_id", sessionId, "content", line));
+                    }
+                } finally {
+                    if (!client.disconnected().isDone()) client.call("session.close", Map.of("session_id", sessionId));
+                }
+                return 0;
+            }
+        } catch (ConnectException e) {
+            err.println("error: core not running");
+        } catch (ConfigException | IOException e) {
+            err.println("error: " + e.getMessage());
+        }
         return 1;
     }
 

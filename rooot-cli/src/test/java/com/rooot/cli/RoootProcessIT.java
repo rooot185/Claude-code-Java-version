@@ -129,9 +129,10 @@ class RoootProcessIT {
                 assertTrue(modelStarted.await(20, TimeUnit.SECONDS));
                 assertEquals("0.0.1", second.call("core.ping", Map.of("client", "observer"))
                         .get("server_version").stringValue());
-                var busy = assertThrows(SocketClient.RemoteRpcException.class,
-                        () -> second.call("agent.run", Map.of("goal", "second", "workspace", work.toString())));
-                assertEquals(-32001, busy.code());
+                // S4 已允许不同的一次性会话并行；S2 的全局 busy 断言在此更新。
+                String parallelRun = second.call("agent.run", Map.of("goal", "second", "workspace", work.toString()))
+                        .get("run_id").stringValue();
+                assertNotEquals(runId, parallelRun);
                 releaseModel.countDown();
                 List<JsonNode> one = waitForRun(firstEvents, runId);
                 List<JsonNode> two = waitForRun(secondEvents, runId);
@@ -397,6 +398,57 @@ class RoootProcessIT {
         }
     }
 
+    /** 跨真实 Core、CLI 和本机模拟模型运行两轮；断言第二轮 HTTP 请求确实包含上一轮工具结果。 */
+    @Test
+    void chatSendsTwoTurnsAndClosesSessionOnExit() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("chat-work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391", StandardCharsets.UTF_8);
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> respondToModel(exchange, requests));
+        model.start();
+        Path directory = Files.createDirectories(temporaryHome.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
+                        + model.getAddress().getPort() + "/anthropic\n", StandardCharsets.UTF_8);
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("chat-core.log");
+        Process core = coreProcess(port, log).start();
+        try {
+            waitUntilListening(core, port, log);
+            ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, "chat");
+            builder.directory(work.toFile());
+            builder.redirectErrorStream(true);
+            Process cli = builder.start();
+            try {
+                cli.getOutputStream().write("第一轮读文件\n第二轮还记得吗\n/exit\n".getBytes(StandardCharsets.UTF_8));
+                cli.getOutputStream().close();
+                assertTrue(cli.waitFor(30, TimeUnit.SECONDS));
+                String output = new String(cli.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, cli.exitValue(), output);
+                assertTrue(output.contains("答案：7391"), output);
+                assertFalse(output.contains("test-only-key"), output);
+                assertEquals(3, requests.size());
+                String secondTurn = requests.get(2).toString();
+                assertTrue(secondTurn.contains("第一轮读文件"), secondTurn);
+                assertTrue(secondTurn.contains("第二轮还记得吗"), secondTurn);
+                assertTrue(secondTurn.contains("7391"), secondTurn);
+                Path sessions = directory.resolve("sessions");
+                try (var entries = Files.list(sessions)) {
+                    Path session = entries.findFirst().orElseThrow();
+                    assertEquals("closed", JsonCodec.readTree(Files.readString(session.resolve("meta.json")))
+                            .get("status").stringValue());
+                    assertTrue(Files.readString(session.resolve("thread.jsonl")).contains("第二轮还记得吗"));
+                }
+            } finally {
+                stopProcess(cli);
+            }
+        } finally {
+            stopProcess(core);
+            model.stop(0);
+        }
+    }
+
     // 功能：日志的环境变量覆盖属性文件，JSON 同时输出到控制台和指定文件。
     // 设计：文件设为 ERROR/text/旧路径，环境变量改为 INFO/json/新路径；只有全部覆盖正确才能找到 INFO JSON。
     @Test
@@ -500,6 +552,10 @@ class RoootProcessIT {
         builder.environment().remove("ROOOT_LLM_MODEL");
         builder.environment().remove("ROOOT_LLM_BASE_URL");
         builder.environment().remove("ROOOT_AGENT_MAX_STEPS");
+        builder.environment().remove("ROOOT_SESSIONS_DIR");
+        builder.environment().remove("ROOOT_TRACE_ENABLED");
+        builder.environment().remove("ROOOT_TRACE_FILE");
+        builder.environment().remove("ROOOT_TRACE_INCLUDE_LLM_PAYLOAD");
         builder.environment().put("ROOOT_HOST", "127.0.0.1");
         builder.environment().put("ROOOT_PORT", Integer.toString(port));
         return builder;

@@ -9,7 +9,7 @@ public interface AgentTool {
 
     String description();
 
-    /** JSON Schema 用于告诉模型参数结构；运行时仍需自己检查参数。 */
+    /** 同一份 JSON Schema 用于告诉模型参数结构，也用于调用前的基础校验。 */
     String inputSchema();
 
     /** 普通工具使用调用器的默认超时；需要较长时间的工具可以单独声明上限。 */

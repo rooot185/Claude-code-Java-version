@@ -18,7 +18,7 @@ public final class WriteFileTool implements AgentTool {
     }
     @Override public String inputSchema() {
         return """
-                {"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},
+                {"type":"object","properties":{"path":{"type":"string","pattern":"\\\\S"},"content":{"type":"string"}},
                 "required":["path","content"]}
                 """;
     }

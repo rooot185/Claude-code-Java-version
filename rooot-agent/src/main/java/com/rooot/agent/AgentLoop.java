@@ -7,6 +7,7 @@ import com.rooot.agent.session.SessionStore;
 import com.rooot.agent.tool.ToolInvoker;
 import com.rooot.agent.tool.ToolRegistry;
 import com.rooot.agent.tool.ToolResult;
+import com.rooot.agent.tool.ToolAuthorization;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -35,15 +36,22 @@ public final class AgentLoop {
     private final EventBus bus;
     private final String runId;
     private final int maxSteps;
+    private final ToolAuthorization authorization;
 
     public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry,
                      EventBus bus, String runId, int maxSteps) {
+        this(model, modelName, registry, bus, runId, maxSteps, ToolAuthorization.ALLOW_ALL);
+    }
+
+    public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry,
+                     EventBus bus, String runId, int maxSteps, ToolAuthorization authorization) {
         this.model = model;
         this.modelName = modelName;
         this.registry = registry;
         this.bus = bus;
         this.runId = runId;
         this.maxSteps = maxSteps;
+        this.authorization = authorization;
     }
 
     public Outcome run(String goal) throws IOException {
@@ -62,7 +70,7 @@ public final class AgentLoop {
         UserMessage user = new UserMessage(goal);
         if (store != null) store.append(user);
         history.add(user);
-        ToolInvoker invoker = new ToolInvoker(registry, bus, runId, Duration.ofSeconds(10));
+        ToolInvoker invoker = new ToolInvoker(registry, bus, runId, Duration.ofSeconds(10), authorization);
 
         for (int step = 1; step <= maxSteps; step++) {
             bus.publish(AgentEvent.of("step.started", runId, Map.of("step", step)));

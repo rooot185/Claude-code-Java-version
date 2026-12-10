@@ -42,9 +42,9 @@ public final class TaskTools {
         }
         @Override public String inputSchema() {
             return """
-                    {"type":"object","properties":{"subject":{"type":"string"},
-                    "description":{"type":"string"},"blocked_by":{"type":"array",
-                    "items":{"type":"integer"}}},"required":["subject"]}
+                    {"type":"object","properties":{"subject":{"type":"string","pattern":"\\\\S"},
+                    "description":{"type":["string","null"]},"blocked_by":{"type":["array","null"],
+                    "items":{"type":"integer","minimum":1,"maximum":2147483647}}},"required":["subject"]}
                     """;
         }
         @Override public ToolResult execute(JsonNode args) {
@@ -64,7 +64,7 @@ public final class TaskTools {
         @Override public String description() { return "Get a task and its current dependencies by integer ID."; }
         @Override public String inputSchema() {
             return """
-                    {"type":"object","properties":{"task_id":{"type":"integer"}},"required":["task_id"]}
+                    {"type":"object","properties":{"task_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["task_id"]}
                     """;
         }
         @Override public ToolResult execute(JsonNode args) {
@@ -98,10 +98,10 @@ public final class TaskTools {
         }
         @Override public String inputSchema() {
             return """
-                    {"type":"object","properties":{"task_id":{"type":"integer"},
-                    "status":{"type":"string","enum":["pending","in_progress","completed"]},
-                    "add_blocked_by":{"type":"array","items":{"type":"integer"}},
-                    "remove_blocked_by":{"type":"array","items":{"type":"integer"}}},
+                    {"type":"object","properties":{"task_id":{"type":"integer","minimum":1,"maximum":2147483647},
+                    "status":{"type":["string","null"],"enum":["pending","in_progress","completed",null]},
+                    "add_blocked_by":{"type":["array","null"],"items":{"type":"integer","minimum":1,"maximum":2147483647}},
+                    "remove_blocked_by":{"type":["array","null"],"items":{"type":"integer","minimum":1,"maximum":2147483647}}},
                     "required":["task_id"]}
                     """;
         }

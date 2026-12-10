@@ -41,7 +41,7 @@ public final class BashTool implements AgentTool {
     }
     @Override public String inputSchema() {
         return """
-                {"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},
+                {"type":"object","properties":{"command":{"type":"string","pattern":"\\\\S"},"timeout":{"type":["integer","null"],"minimum":1}},
                 "required":["command"]}
                 """;
     }

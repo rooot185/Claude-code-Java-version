@@ -8,15 +8,19 @@ import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.llm.SpringAiLanguageModel;
 import com.rooot.agent.llm.TracingLanguageModel;
 import com.rooot.agent.session.SessionStore;
+import com.rooot.agent.tool.PermissionManager;
+import com.rooot.agent.tool.ToolAuthorization;
 import com.rooot.common.config.ConfigException;
 import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.trace.TraceSink;
 import com.rooot.core.events.EventHub;
 import com.rooot.core.rpc.InvalidParamsException;
 import com.rooot.core.rpc.RpcException;
+import com.rooot.core.rpc.RpcDispatcher;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,25 +45,31 @@ public final class AgentService implements AutoCloseable {
     private final boolean traceEnabled;
     private final boolean includePayload;
     private final Path sessionsRoot;
+    private final PermissionManager permissions;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
     public AgentService(EventHub hub) {
-        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, TraceSink.NONE, false, false, defaultRoot());
+        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, TraceSink.NONE, false, false, defaultRoot(), defaultPolicy());
     }
     public AgentService(EventHub hub, TraceSink trace, boolean traceEnabled, boolean includePayload) {
-        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, trace, traceEnabled, includePayload, defaultRoot());
+        this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, trace, traceEnabled, includePayload, defaultRoot(), defaultPolicy());
     }
     public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models) {
-        this(hub, configuration, models, TraceSink.NONE, false, false, defaultRoot());
+        this(hub, configuration, models, TraceSink.NONE, false, false, defaultRoot(), defaultPolicy());
     }
     public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models,
                         TraceSink trace, boolean traceEnabled, boolean includePayload) {
-        this(hub, configuration, models, trace, traceEnabled, includePayload, defaultRoot());
+        this(hub, configuration, models, trace, traceEnabled, includePayload, defaultRoot(), defaultPolicy());
     }
     /** 测试可注入临时目录、模型和配置，不接触真实用户数据。 */
     public AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models,
                         TraceSink trace, boolean traceEnabled, boolean includePayload, Path sessionsRoot) {
+        this(hub, configuration, models, trace, traceEnabled, includePayload, sessionsRoot,
+                sessionsRoot.toAbsolutePath().normalize().getParent().resolve("policy.properties"));
+    }
+    private AgentService(EventHub hub, Supplier<AgentConfig> configuration, Function<AgentConfig, LanguageModel> models,
+                         TraceSink trace, boolean traceEnabled, boolean includePayload, Path sessionsRoot, Path policyFile) {
         this.hub = hub;
         this.configuration = configuration;
         this.models = models;
@@ -67,6 +77,12 @@ public final class AgentService implements AutoCloseable {
         this.traceEnabled = traceEnabled;
         this.includePayload = includePayload;
         this.sessionsRoot = sessionsRoot.toAbsolutePath().normalize();
+        try {
+            int timeout = AgentConfigLoader.permissionTimeoutSeconds(Path.of(System.getProperty("user.home")), System.getenv());
+            this.permissions = new PermissionManager(policyFile, Duration.ofSeconds(timeout));
+        } catch (IOException e) {
+            throw new IllegalStateException("无法读取权限策略", e);
+        }
     }
 
     private static Path defaultRoot() {
@@ -75,22 +91,38 @@ public final class AgentService implements AutoCloseable {
                 ? Path.of(System.getProperty("user.home"), ".rooot", "sessions") : Path.of(override);
     }
 
+    private static Path defaultPolicy() {
+        return Path.of(System.getProperty("user.home"), ".rooot", "policy.properties");
+    }
+
     public Map<String, Object> create(JsonNode params) {
+        return create(params, null);
+    }
+
+    public Map<String, Object> create(JsonNode params, RpcDispatcher.Connection connection) {
         requireObject(params);
         Path workspace = EventHub.checkedWorkspace(EventHub.requiredText(params, "workspace"));
         String title = optionalText(params, "title", "");
         Session session = createSession(workspace, "chat", title);
+        session.owner = connection;
+        permissions.bind(session.id, connection);
         return Map.of("session_id", session.id, "status", session.status);
     }
 
     /** 兼容 S2：立即返回 run ID；内部为这次运行创建用完即关闭的会话。 */
     public Map<String, Object> start(JsonNode params) {
+        return start(params, null);
+    }
+
+    public Map<String, Object> start(JsonNode params, RpcDispatcher.Connection connection) {
         requireObject(params);
         String goal = EventHub.requiredText(params, "goal");
         Path workspace = EventHub.checkedWorkspace(EventHub.requiredText(params, "workspace"));
         AgentConfig config = loadConfig();
         Session session = createSession(workspace, "one_shot", "");
-        String runId = begin(session, goal);
+        session.owner = connection;
+        permissions.bind(session.id, connection);
+        String runId = begin(session, goal, connection);
         try {
             workers.submit(() -> execute(session, goal, runId, config));
         } catch (RejectedExecutionException e) {
@@ -102,10 +134,14 @@ public final class AgentService implements AutoCloseable {
 
     /** 这个 RPC 等待本轮完成；SocketServer 让它在独立虚拟线程中执行。 */
     public Map<String, Object> send(JsonNode params) {
+        return send(params, null);
+    }
+
+    public Map<String, Object> send(JsonNode params, RpcDispatcher.Connection connection) {
         requireObject(params);
         Session session = lookup(EventHub.requiredText(params, "session_id"));
         String content = EventHub.requiredText(params, "content");
-        String runId = begin(session, content);
+        String runId = begin(session, content, connection);
         AgentConfig config;
         try {
             config = loadConfig();
@@ -160,11 +196,28 @@ public final class AgentService implements AutoCloseable {
         }
     }
 
+    public Map<String, Object> respond(JsonNode params, RpcDispatcher.Connection connection) {
+        requireObject(params);
+        String session = EventHub.requiredText(params, "session_id");
+        String request = EventHub.requiredText(params, "request_id");
+        String decision = EventHub.requiredText(params, "decision");
+        if (!permissions.respond(request, session, decision, connection))
+            throw new RpcException(-32015, "审批无效、已结束或不属于当前连接");
+        return Map.of("accepted", true);
+    }
+
+    public void disconnect(RpcDispatcher.Connection connection) { permissions.disconnect(connection); }
+
     /** 先在锁内占用会话，再启动模型；第二个请求不会进入模型或排队修改历史。 */
-    private String begin(Session session, String content) {
+    private String begin(Session session, String content, RpcDispatcher.Connection connection) {
         synchronized (session) {
             if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
             if (session.status.equals("closed")) throw new RpcException(-32011, "会话已关闭");
+            // 原有协议允许其他客户端发送下一轮；审批只属于发起本轮的连接。
+            if (connection != null) {
+                session.owner = connection;
+                permissions.bind(session.id, connection);
+            }
             boolean resumed = session.status.equals("waiting_for_input");
             session.busy = true;
             session.status = "active";
@@ -190,7 +243,8 @@ public final class AgentService implements AutoCloseable {
             AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), session.workspace, event -> {
                 if (event.type().equals("run.finished")) finished.set(true);
                 hub.publish(event);
-            }, System.err, hub.publicationLock());
+            }, System.err, hub.publicationLock(), session.owner == null
+                    ? ToolAuthorization.ALLOW_ALL : permissions.forSession(session.id));
             runner.run(goal, runId, session.store, session.id);
         } catch (Exception e) {
             // 第三方异常可能含凭据；事件只发送稳定错误原因。
@@ -268,6 +322,7 @@ public final class AgentService implements AutoCloseable {
         String title;
         String status = "active";
         boolean busy;
+        volatile RpcDispatcher.Connection owner;
         Session(String id, Path workspace, String mode, String title, SessionStore store) {
             this.id = id; this.workspace = workspace; this.mode = mode; this.title = title; this.store = store;
         }

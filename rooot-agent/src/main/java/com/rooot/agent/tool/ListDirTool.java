@@ -21,7 +21,7 @@ public final class ListDirTool implements AgentTool {
     }
     @Override public String inputSchema() {
         return """
-                {"type":"object","properties":{"path":{"type":"string"},"max_depth":{"type":"integer"}}}
+                {"type":"object","properties":{"path":{"type":["string","null"]},"max_depth":{"type":["integer","null"],"minimum":1}}}
                 """;
     }
     @Override public ToolResult execute(JsonNode args) {

@@ -17,6 +17,8 @@ final class TuiState {
     private final Map<String, Block> pendingTools = new LinkedHashMap<>();
     // 全局观察时多个 run 可交错输出，按 run 分别累积，不能把不同回答拼到一起。
     private final Map<String, Block> currentLlm = new LinkedHashMap<>();
+    private final Map<String, JsonNode> approvals = new LinkedHashMap<>();
+    private int approvalChoice;
     private boolean observing;
     private String selectedTool = "";
     private String status = "正在连接 Core…";
@@ -30,6 +32,7 @@ final class TuiState {
         blocks.clear();
         pendingTools.clear();
         currentLlm.clear();
+        approvals.clear();
         selectedTool = "";
         scrollOffset = 0;
     }
@@ -78,12 +81,47 @@ final class TuiState {
                     block.elapsed = text(event, "elapsed_ms");
                 }
             }
-            case "run.finished" -> addText("■ run " + (observing ? runId + " " : "")
-                    + text(event, "status") + "  " + text(event, "steps") + " steps");
+            case "permission.requested" -> {
+                if (!observing) {
+                    approvals.put(text(event, "request_id"), event);
+                    approvalChoice = 0;
+                    addText("🔒 审批 " + text(event, "tool_name") + "\n" + wrap(text(event, "params"), 60));
+                }
+            }
+            case "permission.resolved" -> {
+                if (approvals.remove(text(event, "request_id")) != null)
+                    addText("  审批结果: " + text(event, "decision"));
+            }
+            case "run.finished" -> {
+                // 运行被取消时可能没有单独的 resolved 事件；不能留下无法回答的旧审批。
+                boolean removed = approvals.values().removeIf(request -> runId.equals(text(request, "run_id")));
+                if (removed) addText("  审批随运行结束");
+                addText("■ run " + (observing ? runId + " " : "")
+                        + text(event, "status") + "  " + text(event, "steps") + " steps");
+            }
             case "llm.usage" -> addText("  usage in=" + text(event, "input_tokens") + " out=" + text(event, "output_tokens"));
             case "log.line" -> addText(text(event, "level") + " " + text(event, "message"));
             default -> { }
         }
+    }
+
+    synchronized JsonNode approval() { return approvals.isEmpty() ? null : approvals.values().iterator().next(); }
+    synchronized void moveApproval(int delta) { approvalChoice = Math.floorMod(approvalChoice + delta, 4); }
+    synchronized String approvalDecision() {
+        return List.of("allow_once", "always_allow", "deny_once", "always_deny").get(approvalChoice);
+    }
+    synchronized String approvalFooter() {
+        return "审批 y允许一次 a始终允许 n拒绝一次 d始终拒绝 | 当前:"
+                + List.of("允许一次", "始终允许", "拒绝一次", "始终拒绝").get(approvalChoice)
+                + " ↑↓ Enter";
+    }
+    private static String wrap(String value, int width) {
+        StringBuilder result = new StringBuilder();
+        for (int offset = 0; offset < value.length(); offset += width) {
+            if (offset > 0) result.append('\n');
+            result.append(value, offset, Math.min(offset + width, value.length()));
+        }
+        return result.toString();
     }
 
     synchronized void scroll(int delta) {

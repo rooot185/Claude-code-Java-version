@@ -30,6 +30,21 @@ import org.junit.jupiter.api.Test;
 
 class TuiStateTest {
     @Test
+    void permissionCardTracksChoiceAndResolution() {
+        TuiState state = new TuiState();
+        state.event(JsonCodec.readTree("{\"type\":\"permission.requested\",\"run_id\":\"r\",\"request_id\":\"p\",\"tool_name\":\"bash\",\"params\":{\"command\":\"echo hi\"}}"));
+        assertEquals("p", state.approval().get("request_id").stringValue());
+        assertTrue(state.view(10).lines().stream().anyMatch(line -> line.contains("echo hi")));
+        state.moveApproval(1);
+        assertEquals("always_allow", state.approvalDecision());
+        state.event(JsonCodec.readTree("{\"type\":\"permission.resolved\",\"run_id\":\"r\",\"request_id\":\"p\",\"decision\":\"allow_once\"}"));
+        assertEquals(null, state.approval());
+        assertTrue(state.view(10).lines().stream().anyMatch(line -> line.contains("allow_once")));
+        state.event(JsonCodec.readTree("{\"type\":\"permission.requested\",\"run_id\":\"r\",\"request_id\":\"p2\",\"tool_name\":\"bash\",\"params\":{}}"));
+        state.event(JsonCodec.readTree("{\"type\":\"run.finished\",\"run_id\":\"r\",\"status\":\"failed\",\"steps\":1}"));
+        assertEquals(null, state.approval());
+    }
+    @Test
     void virtualTerminalShowsStatusEventsAndScrolls() throws Exception {
         TuiState state = new TuiState();
         state.status("connected");

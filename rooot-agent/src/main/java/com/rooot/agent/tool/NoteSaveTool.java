@@ -11,7 +11,7 @@ public final class NoteSaveTool implements AgentTool {
     @Override public String name() { return "note_save"; }
     @Override public String description() { return "Append durable facts to the current session's notes."; }
     @Override public String inputSchema() {
-        return "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"}},\"required\":[\"content\"]}";
+        return "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"pattern\":\"\\\\S\"}},\"required\":[\"content\"]}";
     }
     @Override public ToolResult execute(JsonNode args) {
         JsonNode content = args == null ? null : args.get("content");

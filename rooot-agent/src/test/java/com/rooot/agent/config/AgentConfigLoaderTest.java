@@ -14,6 +14,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class AgentConfigLoaderTest {
+    @Test
+    void permissionTimeoutDefaultsToSixtyAndRejectsInvalidValues(@org.junit.jupiter.api.io.TempDir java.nio.file.Path home) {
+        assertEquals(60, AgentConfigLoader.permissionTimeoutSeconds(home, java.util.Map.of()));
+        assertEquals(7, AgentConfigLoader.permissionTimeoutSeconds(home, java.util.Map.of("ROOOT_PERMISSION_TIMEOUT_SECONDS", "7")));
+        org.junit.jupiter.api.Assertions.assertThrows(com.rooot.common.config.ConfigException.class,
+                () -> AgentConfigLoader.permissionTimeoutSeconds(home, java.util.Map.of("ROOOT_PERMISSION_TIMEOUT_SECONDS", "0")));
+    }
     @TempDir
     Path home;
 

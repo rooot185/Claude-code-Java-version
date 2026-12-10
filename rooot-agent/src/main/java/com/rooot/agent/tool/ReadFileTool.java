@@ -36,7 +36,7 @@ public final class ReadFileTool implements AgentTool {
     @Override
     public String inputSchema() {
         return """
-                {"type":"object","properties":{"path":{"type":"string",
+                {"type":"object","properties":{"path":{"type":"string","pattern":"\\\\S",
                 "description":"Relative path under the current working directory"}},
                 "required":["path"]}
                 """;

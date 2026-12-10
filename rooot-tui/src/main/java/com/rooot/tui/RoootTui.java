@@ -118,7 +118,7 @@ public final class RoootTui {
                 screen.doResizeIfNecessary();
                 TerminalSize size = screen.getTerminalSize();
                 TuiState.View view = state.view(Math.max(0, size.getRows() - 2));
-                String footer = input.footer(busy.get(), !observe);
+                String footer = state.approval() == null ? input.footer(busy.get(), !observe) : state.approvalFooter();
                 // 没有新事件或窗口变化时不反复清屏，避免终端闪烁和无意义的输出。
                 if (!view.equals(previousView) || size.getColumns() != previousWidth
                         || size.getRows() != previousHeight || !footer.equals(previousFooter)) {
@@ -130,6 +130,29 @@ public final class RoootTui {
                 }
                 KeyStroke key = screen.pollInput();
                 if (key != null) {
+                    var approval = state.approval();
+                    if (approval != null && !(key instanceof MouseAction)) {
+                        if (key.isCtrlDown() && key.getCharacter() != null && Character.toLowerCase(key.getCharacter()) == 'q') break;
+                        if (key.getKeyType() == KeyType.ArrowUp) { state.moveApproval(-1); continue; }
+                        if (key.getKeyType() == KeyType.ArrowDown) { state.moveApproval(1); continue; }
+                        Character ch = key.getCharacter();
+                        String decision = ch == null ? null : switch (Character.toLowerCase(ch)) {
+                            case 'y' -> "allow_once"; case 'a' -> "always_allow";
+                            case 'n' -> "deny_once"; case 'd' -> "always_deny"; default -> null;
+                        };
+                        if (decision == null && key.getKeyType() == KeyType.Enter) decision = state.approvalDecision();
+                        if (decision != null) {
+                            String selected = decision;
+                            SocketClient target = current.get();
+                            String session = currentSession.get();
+                            if (target != null && session != null) Thread.ofVirtual().start(() -> {
+                                try { target.call("permission.respond", Map.of("session_id", session,
+                                        "request_id", approval.get("request_id").stringValue(), "decision", selected)); }
+                                catch (IOException e) { state.status("审批未提交：" + e.getMessage()); }
+                            });
+                            continue;
+                        }
+                    }
                     if (key instanceof MouseAction mouse) {
                         if (mouse.getActionType() == MouseActionType.CLICK_DOWN && mouse.getButton() == 1) {
                             state.toggleRow(mouse.getPosition().getRow() - 1);
@@ -176,7 +199,9 @@ public final class RoootTui {
             }
         } finally {
             stopping.set(true);
-            // 正常退出时先等当前轮结束再关闭会话，确保 notes 与 thread 已写完。
+            // 退出时先断开连接，让 Core 拒绝尚在等待的审批，避免 join 等待整轮造成死锁。
+            if (busy.get() && current.get() != null) current.get().close();
+            // 如本轮仍在运行，断线也会唤醒客户端等待；已完成的历史仍保留。
             Thread active = sending.get();
             if (active != null) {
                 try { active.join(); }
@@ -228,7 +253,7 @@ public final class RoootTui {
                             .get("session_id").stringValue();
                 }
                 Map<String, Object> params = new LinkedHashMap<>();
-                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "log.*"));
+                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "log.*", "permission.*"));
                 params.put("scope", observe ? "global" : "session:" + session);
                 if (replay != null) {
                     params.put("replay_from_run", replay);

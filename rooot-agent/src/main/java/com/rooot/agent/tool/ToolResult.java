@@ -8,6 +8,6 @@ public record ToolResult(String content, boolean error, String errorType) {
 
     public static ToolResult failure(String type, String message) {
         // DeepSeek 的 Anthropic 兼容接口会忽略 is_error，因此错误要写进内容本身。
-        return new ToolResult("Error: " + message, true, type);
+        return new ToolResult("Error: [" + type + "] " + message, true, type);
     }
 }

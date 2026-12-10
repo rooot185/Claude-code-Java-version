@@ -26,6 +26,30 @@ public final class AgentConfigLoader {
         return load(Path.of(System.getProperty("user.home")), System.getenv());
     }
 
+    /** 审批配置独立读取：Core 启动时不应强迫用户先配置模型密钥。 */
+    public static int permissionTimeoutSeconds(Path userHome, Map<String, String> environment) {
+        Path path = userHome.resolve(".rooot").resolve("config.properties");
+        Properties values = new Properties();
+        if (Files.exists(path)) {
+            try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                reader.mark(1);
+                if (reader.read() != '\uFEFF') reader.reset();
+                values.load(reader);
+            } catch (IOException | IllegalArgumentException e) {
+                throw new ConfigException("无法读取用户配置文件: " + path, e);
+            }
+        }
+        String text = environment.getOrDefault("ROOOT_PERMISSION_TIMEOUT_SECONDS",
+                values.getProperty("permission.timeout-seconds", "60"));
+        try {
+            int seconds = Integer.parseInt(text.trim());
+            if (seconds <= 0) throw new NumberFormatException("not positive");
+            return seconds;
+        } catch (NumberFormatException | NullPointerException e) {
+            throw new ConfigException("permission.timeout-seconds 必须是正整数", e);
+        }
+    }
+
     /** 传入目录和环境便于测试，不需要读取或修改真实用户的配置。 */
     public static AgentConfig load(Path userHome, Map<String, String> environment) {
         Path path = userHome.resolve(".rooot").resolve("config.properties");

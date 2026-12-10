@@ -40,6 +40,56 @@ class RoootProcessIT {
     @TempDir
     Path temporaryHome;
 
+    @Test
+    void runAndChatApproveToolInSeparateProcesses() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("approval-work"));
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            boolean tool = calls.getAndIncrement() % 2 == 0;
+            byte[] bytes = mockStream(tool, "write_file", "{\"path\":\"approved.txt\",\"content\":\"yes\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        model.start();
+        Path config = Files.createDirectories(temporaryHome.resolve(".rooot")).resolve("config.properties");
+        Files.writeString(config, "llm.api-key=fake\nllm.base-url=http://127.0.0.1:"
+                + model.getAddress().getPort() + "/anthropic\n");
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("approval-core.log");
+        ProcessBuilder approvalCore = coreProcess(port, log);
+        approvalCore.environment().put("ROOOT_SESSIONS_DIR", temporaryHome.resolve("custom/sessions").toString());
+        Process core = approvalCore.start();
+        try {
+            waitUntilListening(core, port, log);
+            for (String mode : List.of("run", "chat", "persist")) {
+                Files.deleteIfExists(work.resolve("approved.txt"));
+                String[] args = "chat".equals(mode) ? new String[]{"chat"} : new String[]{"run", "--goal", "write"};
+                ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, args);
+                builder.directory(work.toFile());
+                builder.redirectErrorStream(true);
+                Process cli = builder.start();
+                try {
+                    String input = "chat".equals(mode) ? "write\ny\n/exit\n" : "persist".equals(mode) ? "a\n" : "y\n";
+                    cli.getOutputStream().write(input.getBytes(StandardCharsets.UTF_8));
+                    cli.getOutputStream().close();
+                    assertTrue(cli.waitFor(45, TimeUnit.SECONDS), mode + " 未及时退出");
+                    String output = new String(cli.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                    assertEquals(0, cli.exitValue(), output);
+                    assertTrue(output.contains("[审批]"), output);
+                    assertEquals("yes", Files.readString(work.resolve("approved.txt")), output);
+                    if ("persist".equals(mode)) {
+                        assertTrue(Files.exists(temporaryHome.resolve(".rooot/policy.properties")));
+                        assertFalse(Files.exists(temporaryHome.resolve("custom/policy.properties")));
+                    }
+                } finally { stopProcess(cli); }
+            }
+        } finally { stopProcess(core); model.stop(0); }
+    }
+
     // 功能：启动后台进程后，独立的 CLI 能显示版本、运行时长和往返耗时。
     // 设计：用操作系统分配的临时端口和临时用户目录，既验证真实 TCP，也不改用户配置。
     @Test
@@ -573,16 +623,20 @@ class RoootProcessIT {
     }
 
     private String mockStream(boolean toolCall) {
+        return mockStream(toolCall, "read_file", "{\"path\":\"sample.txt\"}");
+    }
+
+    private String mockStream(boolean toolCall, String toolName, String toolArguments) {
         String start = event("message_start", Map.of("type", "message_start", "message", Map.of(
                 "id", "msg-test", "type", "message", "role", "assistant", "content", List.of(),
                 "model", "deepseek-v4-pro", "usage", Map.of("input_tokens", 10, "output_tokens", 0))));
         String block = toolCall
                 ? event("content_block_start", Map.of("type", "content_block_start", "index", 0,
-                        "content_block", Map.of("type", "tool_use", "id", "call-1", "name", "read_file",
+                        "content_block", Map.of("type", "tool_use", "id", "call-1", "name", toolName,
                                 "input", Map.of())))
                         + event("content_block_delta", Map.of("type", "content_block_delta", "index", 0,
                                 "delta", Map.of("type", "input_json_delta", "partial_json",
-                                        "{\"path\":\"sample.txt\"}")))
+                                        toolArguments)))
                 : event("content_block_start", Map.of("type", "content_block_start", "index", 0,
                         "content_block", Map.of("type", "text", "text", "")))
                         + event("content_block_delta", Map.of("type", "content_block_delta", "index", 0,

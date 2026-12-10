@@ -28,6 +28,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 
@@ -87,7 +88,7 @@ public final class RoootCli {
         }
         if (args.length == 3 && "run".equals(args[0]) && "--goal".equals(args[1])
                 && !args[2].isBlank()) {
-            return runAgent(args[2], out, err);
+            return runAgent(args[2], in, out, err);
         }
         if (args.length == 1 && "chat".equals(args[0])) {
             return chat(in, out, err);
@@ -108,17 +109,26 @@ public final class RoootCli {
                 if (sessionId.isBlank()) throw new IOException("Core 未返回会话 ID");
                 try {
                     StdoutPrinter printer = new StdoutPrinter(out, err);
-                    client.onEvent(printer);
+                    BlockingQueue<JsonNode> events = new ArrayBlockingQueue<>(16384);
+                    client.onEvent(event -> { if (!events.offer(event)) client.close(); });
                     client.call("event.subscribe", Map.of("topics", List.of("*"), "scope", "session:" + sessionId));
                     out.println("[session] " + sessionId + "（输入 /exit 或 Ctrl+Z 结束）");
-                    BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+                    InputLines lines = new InputLines(input);
                     while (true) {
                         out.print("> ");
                         out.flush();
-                        String line = reader.readLine();
+                        String line = lines.take();
                         if (line == null || line.strip().equals("/exit") || line.strip().equals("/quit")) break;
                         if (line.isBlank()) continue;
-                        client.callUntilComplete("session.send_message", Map.of("session_id", sessionId, "content", line));
+                        AtomicBoolean done = new AtomicBoolean();
+                        AtomicReference<IOException> failure = new AtomicReference<>();
+                        Thread.ofVirtual().name("rooot-cli-send").start(() -> {
+                            try { client.callUntilComplete("session.send_message", Map.of("session_id", sessionId, "content", line)); }
+                            catch (IOException e) { failure.set(e); }
+                            finally { done.set(true); }
+                        });
+                        processEvents(client, events, lines, printer, out, null, done);
+                        if (failure.get() != null) throw failure.get();
                     }
                 } finally {
                     if (!client.disconnected().isDone()) client.call("session.close", Map.of("session_id", sessionId));
@@ -129,12 +139,15 @@ public final class RoootCli {
             err.println("error: core not running");
         } catch (ConfigException | IOException e) {
             err.println("error: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            err.println("error: 会话已中断");
         }
         return 1;
     }
 
     /** 先订阅再发起运行，防止 run.started 早于 CLI 建立监听而丢失。 */
-    private static int runAgent(String goal, PrintStream out, PrintStream err) {
+    private static int runAgent(String goal, InputStream input, PrintStream out, PrintStream err) {
         try {
             RoootConfig config = ConfigLoader.load();
             try (SocketClient client = SocketClient.connect(config.host(), config.port())) {
@@ -146,7 +159,7 @@ public final class RoootCli {
                         client.close();
                     }
                 });
-                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "log.*"),
+                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "log.*", "permission.*"),
                         "scope", "global"));
                 String workspace = Path.of("").toAbsolutePath().normalize().toString();
                 JsonNode result = client.call("agent.run", Map.of("goal", goal, "workspace", workspace));
@@ -156,23 +169,9 @@ public final class RoootCli {
                 }
                 String runId = id.stringValue();
                 StdoutPrinter printer = new StdoutPrinter(out, err);
-                while (true) {
-                    // 命令响应到达之前产生的事件已经放进队列，因此不会丢失。
-                    JsonNode event = events.poll(250, TimeUnit.MILLISECONDS);
-                    if (event == null) {
-                        if (client.disconnected().isDone()) {
-                            throw new IOException(overflow.get() ? "事件太多，客户端无法及时处理" : "Core 连接已断开");
-                        }
-                        continue;
-                    }
-                    if (!runId.equals(StdoutPrinter.text(event, "run_id"))) {
-                        continue;
-                    }
-                    printer.accept(event);
-                    if ("run.finished".equals(StdoutPrinter.text(event, "type"))) {
-                        return "success".equals(StdoutPrinter.text(event, "status")) ? 0 : 1;
-                    }
-                }
+                String status = processEvents(client, events, new InputLines(input), printer, out, runId, null);
+                if (overflow.get()) throw new IOException("事件太多，客户端无法及时处理");
+                return "success".equals(status) ? 0 : 1;
             }
         } catch (ConfigException e) {
             err.println("error: " + e.getMessage());
@@ -194,6 +193,73 @@ public final class RoootCli {
             err.println("error: 无法与 Core 完成运行");
             return 1;
         }
+    }
+
+    /** 事件读线程绝不读终端；主线程可同时处理审批、运行完成和断连。 */
+    private static String processEvents(SocketClient client, BlockingQueue<JsonNode> events, InputLines input,
+                                        StdoutPrinter printer, PrintStream out, String runId, AtomicBoolean done)
+            throws IOException, InterruptedException {
+        JsonNode approval = null;
+        boolean eof = false;
+        String status = "";
+        while (done == null || !done.get() || !events.isEmpty()) {
+            JsonNode event = events.poll(100, TimeUnit.MILLISECONDS);
+            if (event != null && (runId == null || runId.equals(StdoutPrinter.text(event, "run_id")))) {
+                String type = StdoutPrinter.text(event, "type");
+                printer.accept(event);
+                if ("permission.requested".equals(type)) {
+                    approval = event;
+                    out.println("\n[审批] " + StdoutPrinter.text(event, "tool_name") + " " + event.get("params"));
+                    out.print("y=允许一次 a=始终允许 n=拒绝一次 d=始终拒绝 > ");
+                    out.flush();
+                } else if ("permission.resolved".equals(type) && approval != null
+                        && StdoutPrinter.text(approval, "request_id").equals(StdoutPrinter.text(event, "request_id"))) {
+                    approval = null;
+                } else if ("run.finished".equals(type)) {
+                    status = StdoutPrinter.text(event, "status");
+                    if (done == null) return status;
+                }
+            }
+            if (approval != null) {
+                String answer = eof ? InputLines.EOF : input.poll();
+                if (answer != null) {
+                    if (InputLines.EOF.equals(answer)) eof = true;
+                    String decision = switch (answer.strip().toLowerCase()) {
+                        case "y" -> "allow_once";
+                        case "a" -> "always_allow";
+                        case "d" -> "always_deny";
+                        default -> "deny_once";
+                    };
+                    try {
+                        client.call("permission.respond", Map.of("request_id", StdoutPrinter.text(approval, "request_id"),
+                                "session_id", StdoutPrinter.text(approval, "session_id"), "decision", decision));
+                    } catch (SocketClient.RemoteRpcException ignored) { /* 审批可能刚好超时。 */ }
+                    approval = null;
+                }
+            }
+            if (client.disconnected().isDone()) throw new IOException("Core 连接已断开");
+        }
+        return status;
+    }
+
+    /** 唯一读取 stdin 的线程，避免多个审批和聊天输入争抢同一个流。 */
+    private static final class InputLines {
+        private static final String EOF = "\u0000";
+        private final BlockingQueue<String> lines = new java.util.concurrent.LinkedBlockingQueue<>();
+        private volatile boolean ended;
+        InputLines(InputStream input) {
+            Thread.ofVirtual().name("rooot-cli-input").start(() -> {
+                try {
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = reader.readLine()) != null) lines.put(line);
+                } catch (IOException ignored) {
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                finally { ended = true; lines.offer(EOF); }
+            });
+        }
+        String take() throws InterruptedException { String s = lines.take(); return EOF.equals(s) ? null : s; }
+        String poll() { String s = lines.poll(); return s == null && ended ? EOF : s; }
     }
 
     /** 连接、发送一行请求、读取一行响应；耗时由客户端在本地计算。 */

@@ -46,7 +46,7 @@ public final class ProtocolDocGenerator {
         exampleEvent.put("run_id", "20261208-120000-abcdef01");
 
         StringBuilder doc = new StringBuilder();
-        doc.append("# Rooot 线路协议（S4）\n\n")
+        doc.append("# Rooot 线路协议（S5）\n\n")
                 .append("> 此文件由协议模型和生成器生成，请运行生成命令更新。\n\n")
                 .append("## 传输与范围\n\n")
                 .append("- TCP 默认监听 `127.0.0.1:7437`，使用 UTF-8。\n")
@@ -67,6 +67,8 @@ public final class ProtocolDocGenerator {
                 .append("- `session.send_message` 接收 `session_id`、`content`，等本轮完成后返回 `run_id`；等待期间仍推送事件。不同会话可并行，同一会话忙时拒绝新消息。\n")
                 .append("- `session.get_history` 接收 `session_id`，返回 `messages`；历史超过单条响应大小时返回 -32013，完整文件仍在本地。\n")
                 .append("- `session.close` 接收 `session_id`，返回 `status`；Core 重启后 S4 暂不恢复旧会话。\n")
+                .append("- `permission.requested` 事件包含 `request_id`、`session_id`、`tool_use_id`、`tool_name`、`params`、`outside_cwd`；`permission.resolved` 包含请求 ID 和最终决定。\n")
+                .append("- `permission.respond` 接收 `session_id`、`request_id`、`decision`；决定为 `allow_once`、`deny_once`、`always_allow` 或 `always_deny`。只接受发起本轮请求的连接回复，过期或重复答复无效。\n")
                 .append("- `event.subscribe` 使用 `topics`（支持 `*`、`?`）和 `scope`（`global`、`run:<run_id>` 或 `session:<session_id>`）筛选事件。\n")
                 .append("- 会话事件包括 `session.created`、`session.message_received`、`session.resumed`、`session.waiting_for_input` 和 `session.closed`；关联事件包含 `session_id`。\n")
                 .append("- 指定 `replay_from_run` 时还需提供原项目 `workspace`；从文件开头回放后继续实时订阅。\n")
@@ -83,7 +85,8 @@ public final class ProtocolDocGenerator {
                 .append("| -32010 | 会话不存在 |\n")
                 .append("| -32011 | 会话已关闭 |\n")
                 .append("| -32012 | 同一会话正在处理消息 |\n")
-                .append("| -32013 | 会话历史超过单条响应上限 |\n\n")
+                .append("| -32013 | 会话历史超过单条响应上限 |\n")
+                .append("| -32015 | 审批无效、已结束或不属于当前连接 |\n\n")
                 .append("## 协议模型及 JSON Schema\n\n")
                 .append("Schema 描述数据结构；运行时仍会独立验证输入。\n\n");
 

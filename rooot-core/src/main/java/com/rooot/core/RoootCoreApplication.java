@@ -95,12 +95,16 @@ public class RoootCoreApplication {
     @Bean
     SocketServer socketServer(RoootConfig config, RpcDispatcher dispatcher, EventHub hub, AgentService agent,
                               TraceWriter trace) {
-        dispatcher.register("agent.run", agent::start);
-        dispatcher.register("session.create", agent::create);
-        dispatcher.register("session.send_message", agent::send);
+        dispatcher.registerConnected("agent.run", agent::start);
+        dispatcher.registerConnected("session.create", agent::create);
+        dispatcher.registerConnected("session.send_message", agent::send);
+        dispatcher.registerConnected("permission.respond", agent::respond);
         dispatcher.register("session.get_history", agent::history);
         dispatcher.register("session.close", agent::closeSession);
         dispatcher.registerConnected("event.subscribe", hub::subscribe);
-        return new SocketServer(config.host(), config.port(), dispatcher, hub::unsubscribe, trace);
+        return new SocketServer(config.host(), config.port(), dispatcher, connection -> {
+            hub.unsubscribe(connection);
+            agent.disconnect(connection);
+        }, trace);
     }
 }

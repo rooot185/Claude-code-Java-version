@@ -169,11 +169,16 @@ public final class RoootTui {
                     if (action.content() != null) {
                         SocketClient client = current.get();
                         String session = currentSession.get();
+                        String command = action.content().strip();
+                        boolean compact = command.equals("/compact") || command.startsWith("/compact ");
+                        String focus = compact ? command.substring("/compact".length()).strip() : "";
+                        String method = compact ? "session.compact" : "session.send_message";
+                        Map<String, Object> request = compact ? Map.of("session_id", session, "focus", focus)
+                                : Map.of("session_id", session, "content", action.content());
                         busy.set(true);
                         Thread worker = Thread.ofVirtual().name("rooot-tui-send").unstarted(() -> {
                             try {
-                                client.callUntilComplete("session.send_message",
-                                        Map.of("session_id", session, "content", action.content()));
+                                client.callUntilComplete(method, request);
                             } catch (IOException e) {
                                 state.status("发送失败：" + e.getMessage());
                             } finally {
@@ -253,7 +258,7 @@ public final class RoootTui {
                             .get("session_id").stringValue();
                 }
                 Map<String, Object> params = new LinkedHashMap<>();
-                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "log.*", "permission.*"));
+                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*"));
                 params.put("scope", observe ? "global" : "session:" + session);
                 if (replay != null) {
                     params.put("replay_from_run", replay);

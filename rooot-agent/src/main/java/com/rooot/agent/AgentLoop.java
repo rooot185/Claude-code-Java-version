@@ -2,6 +2,10 @@ package com.rooot.agent;
 
 import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.event.EventBus;
+import com.rooot.agent.context.ContextCompactor;
+import com.rooot.agent.context.ContextHistory;
+import com.rooot.agent.context.ContextMemory;
+import com.rooot.agent.context.ContextWindowResolver.Window;
 import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.session.SessionStore;
 import com.rooot.agent.tool.ToolInvoker;
@@ -9,6 +13,7 @@ import com.rooot.agent.tool.ToolRegistry;
 import com.rooot.agent.tool.ToolResult;
 import com.rooot.agent.tool.ToolAuthorization;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,6 +42,10 @@ public final class AgentLoop {
     private final String runId;
     private final int maxSteps;
     private final ToolAuthorization authorization;
+    private final Path userHome;
+    private final Path workspace;
+    private final Window window;
+    private final int autoCompactPercent;
 
     public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry,
                      EventBus bus, String runId, int maxSteps) {
@@ -45,6 +54,13 @@ public final class AgentLoop {
 
     public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry,
                      EventBus bus, String runId, int maxSteps, ToolAuthorization authorization) {
+        this(model, modelName, registry, bus, runId, maxSteps, authorization, null, null,
+                new Window(200_000, "fallback_estimate"), 90);
+    }
+
+    public AgentLoop(LanguageModel model, String modelName, ToolRegistry registry, EventBus bus, String runId,
+                     int maxSteps, ToolAuthorization authorization, Path userHome, Path workspace,
+                     Window window, int autoCompactPercent) {
         this.model = model;
         this.modelName = modelName;
         this.registry = registry;
@@ -52,6 +68,10 @@ public final class AgentLoop {
         this.runId = runId;
         this.maxSteps = maxSteps;
         this.authorization = authorization;
+        this.userHome = userHome;
+        this.workspace = workspace;
+        this.window = window;
+        this.autoCompactPercent = autoCompactPercent;
     }
 
     public Outcome run(String goal) throws IOException {
@@ -61,10 +81,8 @@ public final class AgentLoop {
     /** 每轮先恢复有效历史，再保存本轮输入；系统提示每次按当前笔记重新构造。 */
     public Outcome run(String goal, SessionStore store) throws IOException {
         List<Message> history = new ArrayList<>();
-        List<Message> previous = store == null ? List.of() : store.load();
-        String notes = store == null ? "" : store.notes();
-        String system = SYSTEM_PROMPT + (store == null ? "" :
-                " Remember important durable facts by calling note_save.\n\nSession notes:\n" + notes);
+        List<Message> previous = store == null ? List.of() : ContextHistory.prepare(store.load());
+        String system = ContextMemory.appendTo(SYSTEM_PROMPT, userHome, workspace, store);
         history.add(new SystemMessage(system));
         history.addAll(previous);
         UserMessage user = new UserMessage(goal);
@@ -88,11 +106,12 @@ public final class AgentLoop {
                 }
                 return new Outcome("failed", "llm_error", step);
             }
-            LanguageModel.Usage usage = response.usage();
+            LanguageModel.Usage usage = response.usage() == null ? LanguageModel.Usage.empty() : response.usage();
             bus.publish(AgentEvent.of("llm.usage", runId, Map.of(
                     "input_tokens", usage.inputTokens(), "output_tokens", usage.outputTokens(),
                     "cache_read_input_tokens", usage.cacheReadInputTokens(),
-                    "cache_creation_input_tokens", usage.cacheCreationInputTokens())));
+                    "cache_creation_input_tokens", usage.cacheCreationInputTokens(), "available", usage.available())));
+            Double percent = publishContextUsage(usage);
 
             AssistantMessage assistant = response.message();
             // Anthropic 格式要求先记录 assistant 的 tool_use，再紧跟对应的 tool_result。
@@ -127,8 +146,54 @@ public final class AgentLoop {
                 // 例如 max_tokens 表示回答被截断，不能错误地宣布任务成功。
                 return new Outcome("failed", "llm_incomplete", step);
             }
+            // 只在 tool_use/result 已完整配对、且还有下一步时压缩，避免破坏模型协议。
+            if (store != null && step < maxSteps && autoCompactPercent > 0
+                    && percent != null && percent >= autoCompactPercent) {
+                try {
+                    String summary = new ContextCompactor().summarize(model, history, "");
+                    Path summaryFile = store.saveSummary(summary);
+                    // 原始新消息已经逐条写入 thread；这里只替换本轮内存，不改变持久化历史。
+                    history.clear();
+                    history.add(new SystemMessage(system));
+                    history.addAll(ContextCompactor.resumeMessages(summary));
+                    bus.publish(AgentEvent.of("context.compacted", runId,
+                            Map.of("mode", "auto", "summary_file", summaryFile.getFileName().toString())));
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
+                        Thread.currentThread().interrupt();
+                        return new Outcome("failed", "cancelled", step);
+                    }
+                    // 不把第三方异常原文写进事件，防止包含用户数据或认证信息。
+                    bus.publish(AgentEvent.of("context.compaction_failed", runId,
+                            Map.of("mode", "auto", "reason", "summary_or_save_failed")));
+                }
+            }
         }
         return new Outcome("failed", "exceeded_max_steps", maxSteps);
+    }
+
+    private Double publishContextUsage(LanguageModel.Usage usage) {
+        Map<String, Object> fields = new java.util.LinkedHashMap<>();
+        fields.put("window_tokens", window.tokens());
+        fields.put("window_source", window.source());
+        boolean known = usage.available() && usage.inputTokens() >= 0 && usage.cacheReadInputTokens() >= 0
+                && usage.cacheCreationInputTokens() >= 0;
+        fields.put("known", known);
+        Double percentage = null;
+        if (known) {
+            long total;
+            try {
+                total = Math.addExact(Math.addExact((long) usage.inputTokens(), usage.cacheReadInputTokens()),
+                        usage.cacheCreationInputTokens());
+            } catch (ArithmeticException e) {
+                total = Long.MAX_VALUE;
+            }
+            percentage = total * 100.0 / window.tokens();
+            fields.put("input_tokens_total", total);
+            fields.put("percentage", percentage);
+        }
+        bus.publish(AgentEvent.of("context.usage", runId, fields));
+        return percentage;
     }
 
     public record Outcome(String status, String reason, int steps) {

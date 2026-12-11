@@ -3,6 +3,9 @@ package com.rooot.core.agent;
 import com.rooot.agent.AgentRunner;
 import com.rooot.agent.config.AgentConfig;
 import com.rooot.agent.config.AgentConfigLoader;
+import com.rooot.agent.context.ContextCompactor;
+import com.rooot.agent.context.ContextHistory;
+import com.rooot.agent.context.ContextWindowResolver;
 import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.llm.SpringAiLanguageModel;
@@ -46,6 +49,7 @@ public final class AgentService implements AutoCloseable {
     private final boolean includePayload;
     private final Path sessionsRoot;
     private final PermissionManager permissions;
+    private final ContextWindowResolver windows = new ContextWindowResolver();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
@@ -169,6 +173,43 @@ public final class AgentService implements AutoCloseable {
         }
     }
 
+    /** 手动摘要是长请求；整个过程独占该会话，但不阻塞其他会话及同连接的事件。 */
+    public Map<String, Object> compact(JsonNode params) {
+        requireObject(params);
+        Session session = lookup(EventHub.requiredText(params, "session_id"));
+        String focus = optionalText(params, "focus", "");
+        if (focus.length() > 4000) throw new InvalidParamsException("focus 不能超过 4000 个字符");
+        synchronized (session) {
+            if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
+            if (session.status.equals("closed")) throw new RpcException(-32011, "会话已关闭");
+            session.busy = true;
+        }
+        try {
+            AgentConfig config = loadConfig();
+            List<org.springframework.ai.chat.messages.Message> history =
+                    ContextHistory.prepare(session.store.loadForCompaction());
+            if (history.isEmpty()) throw new RpcException(-32016, "没有可压缩的会话历史");
+            publish("context.compaction_started", session, null, Map.of("mode", "manual"));
+            try (LanguageModel actual = models.apply(config)) {
+                LanguageModel model = traceEnabled ? new TracingLanguageModel(actual, trace, null, includePayload) : actual;
+                String summary = new ContextCompactor().summarize(model, history, focus);
+                Path backup = session.store.replaceWithSummary(ContextCompactor.messages(summary));
+                publish("context.compacted", session, null,
+                        Map.of("mode", "manual", "backup_file", backup.getFileName().toString()));
+                return Map.of("status", "compacted", "backup_file", backup.getFileName().toString());
+            }
+        } catch (RpcException e) {
+            throw e;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            publish("context.compaction_failed", session, null,
+                    Map.of("mode", "manual", "reason", "summary_or_save_failed"));
+            throw new RpcException(-32016, "会话压缩失败，原始历史或备份仍保留");
+        } finally {
+            synchronized (session) { session.busy = false; }
+        }
+    }
+
     public Map<String, Object> closeSession(JsonNode params) {
         requireObject(params);
         Session session = lookup(EventHub.requiredText(params, "session_id"));
@@ -240,11 +281,13 @@ public final class AgentService implements AutoCloseable {
         AtomicBoolean finished = new AtomicBoolean();
         try (LanguageModel actual = models.apply(config)) {
             LanguageModel model = traceEnabled ? new TracingLanguageModel(actual, trace, runId, includePayload) : actual;
+            var window = windows.resolve(config);
             AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), session.workspace, event -> {
                 if (event.type().equals("run.finished")) finished.set(true);
                 hub.publish(event);
             }, System.err, hub.publicationLock(), session.owner == null
-                    ? ToolAuthorization.ALLOW_ALL : permissions.forSession(session.id));
+                    ? ToolAuthorization.ALLOW_ALL : permissions.forSession(session.id),
+                    config.userHome(), window, config.autoCompactPercent());
             runner.run(goal, runId, session.store, session.id);
         } catch (Exception e) {
             // 第三方异常可能含凭据；事件只发送稳定错误原因。

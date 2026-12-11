@@ -112,7 +112,7 @@ public final class RoootCli {
                     BlockingQueue<JsonNode> events = new ArrayBlockingQueue<>(16384);
                     client.onEvent(event -> { if (!events.offer(event)) client.close(); });
                     client.call("event.subscribe", Map.of("topics", List.of("*"), "scope", "session:" + sessionId));
-                    out.println("[session] " + sessionId + "（输入 /exit 或 Ctrl+Z 结束）");
+                    out.println("[session] " + sessionId + "（/compact [重点] 压缩；/exit 或 Ctrl+Z 结束）");
                     InputLines lines = new InputLines(input);
                     while (true) {
                         out.print("> ");
@@ -120,15 +120,25 @@ public final class RoootCli {
                         String line = lines.take();
                         if (line == null || line.strip().equals("/exit") || line.strip().equals("/quit")) break;
                         if (line.isBlank()) continue;
+                        String command = line.strip();
+                        boolean compact = command.equals("/compact") || command.startsWith("/compact ");
+                        String focus = compact ? command.substring("/compact".length()).strip() : "";
+                        String method = compact ? "session.compact" : "session.send_message";
+                        Map<String, Object> request = compact
+                                ? Map.of("session_id", sessionId, "focus", focus)
+                                : Map.of("session_id", sessionId, "content", line);
                         AtomicBoolean done = new AtomicBoolean();
                         AtomicReference<IOException> failure = new AtomicReference<>();
                         Thread.ofVirtual().name("rooot-cli-send").start(() -> {
-                            try { client.callUntilComplete("session.send_message", Map.of("session_id", sessionId, "content", line)); }
+                            try { client.callUntilComplete(method, request); }
                             catch (IOException e) { failure.set(e); }
                             finally { done.set(true); }
                         });
                         processEvents(client, events, lines, printer, out, null, done);
-                        if (failure.get() != null) throw failure.get();
+                        if (failure.get() != null) {
+                            if (!compact || client.disconnected().isDone()) throw failure.get();
+                            err.println("error: " + failure.get().getMessage());
+                        }
                     }
                 } finally {
                     if (!client.disconnected().isDone()) client.call("session.close", Map.of("session_id", sessionId));
@@ -159,7 +169,7 @@ public final class RoootCli {
                         client.close();
                     }
                 });
-                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "log.*", "permission.*"),
+                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*"),
                         "scope", "global"));
                 String workspace = Path.of("").toAbsolutePath().normalize().toString();
                 JsonNode result = client.call("agent.run", Map.of("goal", goal, "workspace", workspace));

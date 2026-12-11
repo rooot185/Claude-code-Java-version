@@ -77,7 +77,7 @@ public final class SpringAiLanguageModel implements LanguageModel {
         }
         org.springframework.ai.chat.metadata.Usage usage = finalUsage.get();
         LanguageModel.Usage counts = LanguageModel.Usage.empty();
-        if (usage != null) {
+        if (usage != null && usage.getPromptTokens() != null) {
             long cacheRead = number(usage.getCacheReadInputTokens());
             long cacheWrite = number(usage.getCacheWriteInputTokens());
             // Spring AI 的 promptTokens 包含缓存命中部分，而 DeepSeek 的 input_tokens 不包含。

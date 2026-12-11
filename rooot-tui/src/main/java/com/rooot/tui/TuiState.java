@@ -22,6 +22,7 @@ final class TuiState {
     private boolean observing;
     private String selectedTool = "";
     private String status = "正在连接 Core…";
+    private String contextStatus = "";
     private int scrollOffset;
     private boolean revealSelection;
     private View lastView = new View("", List.of(), List.of(), List.of());
@@ -35,6 +36,7 @@ final class TuiState {
         approvals.clear();
         selectedTool = "";
         scrollOffset = 0;
+        contextStatus = "";
     }
 
     synchronized void status(String value) {
@@ -100,6 +102,18 @@ final class TuiState {
                         + text(event, "status") + "  " + text(event, "steps") + " steps");
             }
             case "llm.usage" -> addText("  usage in=" + text(event, "input_tokens") + " out=" + text(event, "output_tokens"));
+            case "context.usage" -> {
+                JsonNode known = event.get("known");
+                if (known != null && known.asBoolean() && event.get("percentage") != null) {
+                    contextStatus = "上下文 " + String.format(java.util.Locale.ROOT, "%.1f%%", event.get("percentage").asDouble())
+                            + "（最近请求, " + text(event, "window_source") + "）";
+                } else contextStatus = "上下文用量未知（" + text(event, "window_source") + "）";
+            }
+            case "context.compacted" -> {
+                contextStatus = "压缩完成，待下次请求统计";
+                addText("  上下文" + ("manual".equals(text(event, "mode")) ? "手动" : "自动") + "压缩完成");
+            }
+            case "context.compaction_failed" -> addText("  上下文压缩失败，保留原历史；后续请求仍可能超限");
             case "log.line" -> addText(text(event, "level") + " " + text(event, "message"));
             default -> { }
         }
@@ -191,7 +205,8 @@ final class TuiState {
             ids.add(line.toolId());
             styles.add(line.segments());
         }
-        lastView = new View(status, List.copyOf(lines), List.copyOf(ids), List.copyOf(styles));
+        lastView = new View(status + (contextStatus.isEmpty() ? "" : " | " + contextStatus),
+                List.copyOf(lines), List.copyOf(ids), List.copyOf(styles));
         return lastView;
     }
 

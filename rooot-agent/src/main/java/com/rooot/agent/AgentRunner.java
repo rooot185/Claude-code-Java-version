@@ -3,6 +3,7 @@ package com.rooot.agent;
 import com.rooot.agent.event.AgentEvent;
 import com.rooot.agent.event.EventBus;
 import com.rooot.agent.event.EventWriter;
+import com.rooot.agent.context.ContextWindowResolver.Window;
 import com.rooot.agent.llm.LanguageModel;
 import com.rooot.agent.session.SessionStore;
 import com.rooot.agent.tool.NoteSaveTool;
@@ -38,6 +39,9 @@ public final class AgentRunner {
     private final PrintStream error;
     private final Object publicationLock;
     private final ToolAuthorization authorization;
+    private final Path userHome;
+    private final Window window;
+    private final int autoCompactPercent;
 
     public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
                        Consumer<AgentEvent> listener, PrintStream error) {
@@ -56,6 +60,13 @@ public final class AgentRunner {
     public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
                        Consumer<AgentEvent> listener, PrintStream error, Object publicationLock,
                        ToolAuthorization authorization) {
+        this(model, modelName, maxSteps, workingDirectory, listener, error, publicationLock, authorization,
+                null, new Window(200_000, "fallback_estimate"), 90);
+    }
+
+    public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
+                       Consumer<AgentEvent> listener, PrintStream error, Object publicationLock,
+                       ToolAuthorization authorization, Path userHome, Window window, int autoCompactPercent) {
         this.model = model;
         this.modelName = modelName;
         this.maxSteps = maxSteps;
@@ -64,6 +75,9 @@ public final class AgentRunner {
         this.error = error;
         this.publicationLock = java.util.Objects.requireNonNull(publicationLock);
         this.authorization = java.util.Objects.requireNonNull(authorization);
+        this.userHome = userHome;
+        this.window = java.util.Objects.requireNonNull(window);
+        this.autoCompactPercent = autoCompactPercent;
     }
 
     public Result run(String goal) throws IOException {
@@ -120,7 +134,8 @@ public final class AgentRunner {
             bus.publish(AgentEvent.of("run.started", runId, Map.of("goal", goal)));
             AgentLoop.Outcome outcome;
             try {
-                outcome = new AgentLoop(model, modelName, registry, bus, runId, maxSteps, authorization).run(goal, store);
+                outcome = new AgentLoop(model, modelName, registry, bus, runId, maxSteps, authorization,
+                        userHome, realRoot, window, autoCompactPercent).run(goal, store);
             } catch (RuntimeException e) {
                 // 不把底层异常内容直接写到事件文件，避免意外记录认证信息。
                 outcome = new AgentLoop.Outcome("failed", "internal_error", 0);

@@ -1,4 +1,4 @@
-# Rooot 线路协议（S5）
+# Rooot 线路协议（S6）
 
 > 此文件由协议模型和生成器生成，请运行生成命令更新。
 
@@ -34,6 +34,8 @@
 - `session.create` 接收绝对路径 `workspace` 和可选 `title`，返回 `session_id`、`status`。
 - `session.send_message` 接收 `session_id`、`content`，等本轮完成后返回 `run_id`；等待期间仍推送事件。不同会话可并行，同一会话忙时拒绝新消息。
 - `session.get_history` 接收 `session_id`，返回 `messages`；历史超过单条响应大小时返回 -32013，完整文件仍在本地。
+- `session.compact` 接收 `session_id` 和可选字符串 `focus`；长请求成功后返回 `status=compacted` 与 `backup_file`。同一会话忙时返回 -32012，其他请求和会话可以继续。
+- `context.usage` 描述最近一次请求的总输入用量、水位、窗口和来源；用量未知时 `known=false`。`context.compacted` 与 `context.compaction_failed` 描述自动或手动压缩结果。
 - `session.close` 接收 `session_id`，返回 `status`；Core 重启后 S4 暂不恢复旧会话。
 - `permission.requested` 事件包含 `request_id`、`session_id`、`tool_use_id`、`tool_name`、`params`、`outside_cwd`；`permission.resolved` 包含请求 ID 和最终决定。
 - `permission.respond` 接收 `session_id`、`request_id`、`decision`；决定为 `allow_once`、`deny_once`、`always_allow` 或 `always_deny`。只接受发起本轮请求的连接回复，过期或重复答复无效。
@@ -58,6 +60,7 @@
 | -32012 | 同一会话正在处理消息 |
 | -32013 | 会话历史超过单条响应上限 |
 | -32015 | 审批无效、已结束或不属于当前连接 |
+| -32016 | 会话摘要或压缩失败，原历史或备份仍保留 |
 
 ## 协议模型及 JSON Schema
 

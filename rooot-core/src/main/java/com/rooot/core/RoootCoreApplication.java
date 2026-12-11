@@ -98,6 +98,7 @@ public class RoootCoreApplication {
         dispatcher.registerConnected("agent.run", agent::start);
         dispatcher.registerConnected("session.create", agent::create);
         dispatcher.registerConnected("session.send_message", agent::send);
+        dispatcher.register("session.compact", agent::compact);
         dispatcher.registerConnected("permission.respond", agent::respond);
         dispatcher.register("session.get_history", agent::history);
         dispatcher.register("session.close", agent::closeSession);

@@ -30,6 +30,18 @@ import org.junit.jupiter.api.Test;
 
 class TuiStateTest {
     @Test
+    void contextStatusShowsLastUsageAndInvalidatesItAfterCompaction() {
+        TuiState state = new TuiState();
+        state.status("connected");
+        state.event(JsonCodec.readTree("{\"type\":\"context.usage\",\"known\":true,\"percentage\":91.25,\"window_source\":\"service\"}"));
+        assertTrue(state.view(10).status().contains("91.3%"));
+        state.event(JsonCodec.readTree("{\"type\":\"context.compacted\",\"mode\":\"auto\"}"));
+        assertTrue(state.view(10).status().contains("待下次请求统计"));
+        assertTrue(state.view(10).lines().stream().anyMatch(line -> line.contains("压缩完成")));
+        state.event(JsonCodec.readTree("{\"type\":\"context.usage\",\"known\":false,\"window_source\":\"fallback_estimate\"}"));
+        assertTrue(state.view(10).status().contains("用量未知"));
+    }
+    @Test
     void permissionCardTracksChoiceAndResolution() {
         TuiState state = new TuiState();
         state.event(JsonCodec.readTree("{\"type\":\"permission.requested\",\"run_id\":\"r\",\"request_id\":\"p\",\"tool_name\":\"bash\",\"params\":{\"command\":\"echo hi\"}}"));

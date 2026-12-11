@@ -36,6 +36,25 @@ final class StdoutPrinter implements Consumer<JsonNode> {
                     + " done (" + text(event, "elapsed_ms") + " ms)");
             case "tool.call_failed" -> error.println("[tool] " + text(event, "tool_name")
                     + " failed: " + text(event, "error_message"));
+            case "context.usage" -> {
+                newlineIfNeeded();
+                JsonNode known = event.get("known");
+                if (known != null && known.asBoolean()) {
+                    out.println("[上下文] 最近请求 " + text(event, "input_tokens_total") + "/"
+                            + text(event, "window_tokens") + " token，"
+                            + String.format(java.util.Locale.ROOT, "%.1f%%", event.get("percentage").asDouble())
+                            + "（窗口来源：" + text(event, "window_source") + "）");
+                } else out.println("[上下文] 最近请求用量未知（窗口来源：" + text(event, "window_source") + "）");
+            }
+            case "context.compacted" -> {
+                newlineIfNeeded();
+                out.println("[上下文] " + ("manual".equals(text(event, "mode")) ? "手动" : "自动")
+                        + "压缩完成，水位待下次请求统计");
+            }
+            case "context.compaction_failed" -> {
+                newlineIfNeeded();
+                error.println("[上下文] 压缩失败，保留原历史；后续请求仍可能超出窗口");
+            }
             case "run.finished" -> {
                 newlineIfNeeded();
                 String status = text(event, "status");
@@ -45,7 +64,7 @@ final class StdoutPrinter implements Consumer<JsonNode> {
                     error.println("error: " + reason + explanation(reason));
                 }
             }
-            default -> { /* 用量等事件仍会写入 JSONL，由需要的客户端自行显示。 */ }
+            default -> { /* 不需要展示的事件仍会写入 JSONL。 */ }
         }
     }
 

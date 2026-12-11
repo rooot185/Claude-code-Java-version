@@ -103,6 +103,30 @@ public final class AgentConfigLoader {
         } catch (NumberFormatException | NullPointerException e) {
             throw new ConfigException("agent.max-steps 必须是正整数", e);
         }
-        return new AgentConfig(apiKey.trim(), model.trim(), baseUrl.trim(), maxSteps);
+        String windowText = environment.getOrDefault("ROOOT_CONTEXT_WINDOW_TOKENS",
+                values.getProperty("context.window-tokens", ""));
+        Long window = null;
+        if (windowText != null && !windowText.isBlank()) {
+            try {
+                window = Long.parseLong(windowText.trim());
+                if (window <= 0) throw new NumberFormatException("not positive");
+            } catch (NumberFormatException e) {
+                throw new ConfigException("context.window-tokens 必须是正整数", e);
+            }
+        }
+        String thresholdText = environment.getOrDefault("ROOOT_CONTEXT_AUTO_COMPACT_PERCENT",
+                values.getProperty("context.auto-compact-percent", "90"));
+        int threshold;
+        try {
+            threshold = Integer.parseInt(thresholdText.trim());
+            if (threshold < 0 || threshold > 100) throw new NumberFormatException("out of range");
+        } catch (NumberFormatException | NullPointerException e) {
+            throw new ConfigException("context.auto-compact-percent 必须是 0 到 100 的整数", e);
+        }
+        String modelsUrl = environment.getOrDefault("ROOOT_LLM_MODELS_URL", values.getProperty("llm.models-url"));
+        if (modelsUrl != null && modelsUrl.isBlank()) modelsUrl = null;
+        // 地址的同源校验由实际发送请求的 resolver 再做一次，避免绕开配置加载器时泄露凭据。
+        return new AgentConfig(apiKey.trim(), model.trim(), baseUrl.trim(), maxSteps, window, threshold,
+                modelsUrl == null ? null : modelsUrl.trim(), userHome.toAbsolutePath().normalize());
     }
 }

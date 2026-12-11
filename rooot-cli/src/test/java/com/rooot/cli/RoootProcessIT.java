@@ -499,6 +499,56 @@ class RoootProcessIT {
         }
     }
 
+    /** 独立进程 + 模拟 HTTP 模型，验证 CLI 自动及手动压缩确实经过完整协议。 */
+    @Test
+    void chatRunsAutomaticAndManualCompactionAcrossProcesses() throws Exception {
+        Path work = Files.createDirectory(temporaryHome.resolve("compact-work"));
+        Files.writeString(work.resolve("sample.txt"), "magic=7391", StandardCharsets.UTF_8);
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        model.createContext("/", exchange -> respondToModel(exchange, requests));
+        model.start();
+        Path directory = Files.createDirectories(temporaryHome.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "llm.api-key=test-only-key\nllm.base-url=http://127.0.0.1:"
+                        + model.getAddress().getPort() + "/anthropic\nagent.max-steps=2\n", StandardCharsets.UTF_8);
+        int port = unusedPort();
+        Path log = temporaryHome.resolve("compact-core.log");
+        ProcessBuilder coreBuilder = coreProcess(port, log);
+        coreBuilder.environment().put("ROOOT_CONTEXT_WINDOW_TOKENS", "1");
+        Process core = coreBuilder.start();
+        try {
+            waitUntilListening(core, port, log);
+            ProcessBuilder builder = javaProcess(root().resolve("rooot-cli/target/rooot-cli-0.0.1.jar"), port, "chat");
+            builder.directory(work.toFile()); builder.redirectErrorStream(true);
+            Process cli = builder.start();
+            try {
+                cli.getOutputStream().write("读取文件\n/compact keep-file\n/exit\n".getBytes(StandardCharsets.UTF_8));
+                cli.getOutputStream().close();
+                assertTrue(cli.waitFor(45, TimeUnit.SECONDS), "CLI 没有及时退出");
+                String output = new String(cli.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, cli.exitValue(), output);
+                assertEquals(4, requests.size(), output);
+                assertTrue(requests.get(1).toString().contains("sample.txt"));
+                assertTrue(requests.get(3).toString().contains("keep-file"));
+                for (int i : List.of(1, 3)) {
+                    JsonNode tools = requests.get(i).get("tools");
+                    assertTrue(tools == null || tools.isEmpty(), "摘要请求不应携带工具");
+                }
+                try (var entries = Files.list(directory.resolve("sessions"))) {
+                    Path session = entries.findFirst().orElseThrow();
+                    try (var files = Files.list(session)) {
+                        List<Path> paths = files.toList();
+                        Path backup = paths.stream().filter(p -> p.toString().endsWith(".bak")).findFirst().orElseThrow();
+                        assertTrue(Files.readString(backup).contains("magic=7391"));
+                        assertTrue(paths.stream().anyMatch(p -> p.getFileName().toString().startsWith("summary_")));
+                    }
+                    assertTrue(Files.readString(session.resolve("thread.jsonl")).contains("答案：7391"));
+                }
+            } finally { stopProcess(cli); }
+        } finally { stopProcess(core); model.stop(0); }
+    }
+
     // 功能：日志的环境变量覆盖属性文件，JSON 同时输出到控制台和指定文件。
     // 设计：文件设为 ERROR/text/旧路径，环境变量改为 INFO/json/新路径；只有全部覆盖正确才能找到 INFO JSON。
     @Test
@@ -606,6 +656,10 @@ class RoootProcessIT {
         builder.environment().remove("ROOOT_TRACE_ENABLED");
         builder.environment().remove("ROOOT_TRACE_FILE");
         builder.environment().remove("ROOOT_TRACE_INCLUDE_LLM_PAYLOAD");
+        // 模拟服务只处理对话，固定窗口可避免模型目录 GET 被它误当成一次模型回复。
+        builder.environment().put("ROOOT_CONTEXT_WINDOW_TOKENS", "200000");
+        builder.environment().remove("ROOOT_CONTEXT_AUTO_COMPACT_PERCENT");
+        builder.environment().remove("ROOOT_LLM_MODELS_URL");
         builder.environment().put("ROOOT_HOST", "127.0.0.1");
         builder.environment().put("ROOOT_PORT", Integer.toString(port));
         return builder;

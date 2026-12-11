@@ -1,8 +1,8 @@
 # RoootClaude
 
-RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S4：多轮会话与记忆**。
+RoootClaude 是一个用于学习编码 Agent 核心设计的 Java 项目。当前是 **S6：上下文管理与压缩**。
 
-S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 把 Agent 移入 Core，并让 CLI 与独立 TUI 订阅实时事件和回放历史；S3 增加跨层追踪、任务规划和执行工具；S4 增加多轮会话、历史和会话笔记。
+S0 建立 CLI 和 Core 的通信；S1 实现 Agent 循环、模型调用、文件读取和事件记录；S2 增加进程间事件与回放；S3 增加追踪、任务规划和执行工具；S4 增加多轮会话和笔记；S5 增加工具校验与审批；S6 增加分层记忆、上下文水位和压缩。
 
 ## 从一次 ping 看架构
 
@@ -98,7 +98,7 @@ TUI 浏览模式可使用方向键或 PageUp/PageDown 滚动，按 Tab 或 Shift
 
 不指定 `--workspace` 时，回放从启动 TUI 的当前目录查找。断线后从头回放可能再次显示之前看过的事件。`.cmd` 会在正常退出时恢复原控制台代码页；也可以在 UTF-8 的交互终端直接使用 JAR。
 
-每个会话的 `meta.json`、`thread.jsonl` 和 `notes.md` 位于 `~/.rooot/sessions/<session_id>/`，运行事件仍在工作目录的 `runs/` 下。这些文件可能包含对话和工具结果。S4 不截断会话历史，Core 重启后文件仍在，但暂不能继续旧会话。详见 [S4 学习笔记](docs/s4-guide.md)。
+每个会话的 `meta.json`、`thread.jsonl` 和 `notes.md` 位于 `~/.rooot/sessions/<session_id>/`，运行事件仍在工作目录的 `runs/` 下。这些文件可能包含对话和工具结果。S6 读取历史给模型时会截短过长的工具结果副本；自动压缩只改变当前运行的内存历史。在 chat 或 TUI 输入 `/compact` 可主动压缩并备份原历史。Core 重启后文件仍在，但暂不能继续旧会话。详见 [S6 学习笔记](docs/s6-guide.md)。
 
 复杂目标可以由模型自行拆成任务，任务文件存放在发起运行的目录下 `runs/<run_id>/.tasks/`。`write_file` 会创建或覆盖文件；`bash` 使用当前用户权限运行命令，并不是沙箱，命令可以访问工作目录以外的文件。
 
@@ -163,11 +163,13 @@ Core 默认以 `INFO` 级别、文本格式同时输出到控制台和 `~/.rooot
 
 模型相关的非密钥配置也可用 `ROOOT_LLM_MODEL`、`ROOOT_LLM_BASE_URL`、`ROOOT_AGENT_MAX_STEPS` 覆盖；默认接口地址为 `https://api.deepseek.com/anthropic`。模型配置由 Core 进程在每次任务开始前读取。CLI 和 TUI 为获取连接地址也会解析同一个属性文件，但不使用模型密钥，也不通过 Socket 发送密钥。Core 启动后不会自动获得其他终端中新设置的环境变量；修改此类变量后需重启 Core。
 
+S6 默认按模型服务返回的窗口计算水位，达到 90% 且本轮需要继续调用模型时尝试自动压缩。一般无需新增配置。可选属性 `context.window-tokens` 手动覆盖窗口，`context.auto-compact-percent` 设置 0 到 100（0 表示关闭自动压缩），`llm.models-url` 指定与模型服务同源的模型列表地址；对应环境变量分别为 `ROOOT_CONTEXT_WINDOW_TOKENS`、`ROOOT_CONTEXT_AUTO_COMPACT_PERCENT`、`ROOOT_LLM_MODELS_URL`。无法查到窗口时程序会显示已知值或回退估算的来源。
+
 trace 的可选属性为 `trace.enabled`、`trace.file`、`trace.include-llm-payload`，对应环境变量 `ROOOT_TRACE_ENABLED`、`ROOOT_TRACE_FILE`、`ROOOT_TRACE_INCLUDE_LLM_PAYLOAD`。布尔值使用 `true` 或 `false`；默认启用、默认记录完整模型内容。设置环境变量时需在启动 Core 的终端中设置，查看自定义 trace 文件的 CLI 终端也需读取同一文件路径。无需新增配置即可使用默认行为。
 
 ## 协议和文档
 
-[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录 S2 支持的协议范围、请求与响应示例、事件信封、错误码和由模型生成的 JSON Schema。当前仍只实现项目需要的 JSON-RPC 子集。
+[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 记录当前支持的协议范围、请求与响应示例、事件信封、错误码和由模型生成的 JSON Schema。当前仍只实现项目需要的 JSON-RPC 子集。
 
 修改协议模型后，在 Windows 的项目根目录运行：
 
@@ -194,3 +196,7 @@ S1 的执行流程、工具边界和测试方式见 [S1 学习笔记](docs/s1-gu
 S2 的进程通信、事件订阅和回放方式见 [S2 学习笔记](docs/s2-guide.md)。
 
 S3 的任务工具、trace 和终端交互见 [S3 学习笔记](docs/s3-guide.md)。
+
+S4 的会话与笔记见 [S4 学习笔记](docs/s4-guide.md)，S5 的工具参数和权限审批见 [S5 学习笔记](docs/s5-guide.md)。
+
+S6 的上下文水位、历史截断、自动与手动压缩见 [S6 学习笔记](docs/s6-guide.md)。

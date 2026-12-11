@@ -46,7 +46,7 @@ public final class ProtocolDocGenerator {
         exampleEvent.put("run_id", "20261208-120000-abcdef01");
 
         StringBuilder doc = new StringBuilder();
-        doc.append("# Rooot 线路协议（S5）\n\n")
+        doc.append("# Rooot 线路协议（S6）\n\n")
                 .append("> 此文件由协议模型和生成器生成，请运行生成命令更新。\n\n")
                 .append("## 传输与范围\n\n")
                 .append("- TCP 默认监听 `127.0.0.1:7437`，使用 UTF-8。\n")
@@ -66,6 +66,8 @@ public final class ProtocolDocGenerator {
                 .append("- `session.create` 接收绝对路径 `workspace` 和可选 `title`，返回 `session_id`、`status`。\n")
                 .append("- `session.send_message` 接收 `session_id`、`content`，等本轮完成后返回 `run_id`；等待期间仍推送事件。不同会话可并行，同一会话忙时拒绝新消息。\n")
                 .append("- `session.get_history` 接收 `session_id`，返回 `messages`；历史超过单条响应大小时返回 -32013，完整文件仍在本地。\n")
+                .append("- `session.compact` 接收 `session_id` 和可选字符串 `focus`；长请求成功后返回 `status=compacted` 与 `backup_file`。同一会话忙时返回 -32012，其他请求和会话可以继续。\n")
+                .append("- `context.usage` 描述最近一次请求的总输入用量、水位、窗口和来源；用量未知时 `known=false`。`context.compacted` 与 `context.compaction_failed` 描述自动或手动压缩结果。\n")
                 .append("- `session.close` 接收 `session_id`，返回 `status`；Core 重启后 S4 暂不恢复旧会话。\n")
                 .append("- `permission.requested` 事件包含 `request_id`、`session_id`、`tool_use_id`、`tool_name`、`params`、`outside_cwd`；`permission.resolved` 包含请求 ID 和最终决定。\n")
                 .append("- `permission.respond` 接收 `session_id`、`request_id`、`decision`；决定为 `allow_once`、`deny_once`、`always_allow` 或 `always_deny`。只接受发起本轮请求的连接回复，过期或重复答复无效。\n")
@@ -86,7 +88,8 @@ public final class ProtocolDocGenerator {
                 .append("| -32011 | 会话已关闭 |\n")
                 .append("| -32012 | 同一会话正在处理消息 |\n")
                 .append("| -32013 | 会话历史超过单条响应上限 |\n")
-                .append("| -32015 | 审批无效、已结束或不属于当前连接 |\n\n")
+                .append("| -32015 | 审批无效、已结束或不属于当前连接 |\n")
+                .append("| -32016 | 会话摘要或压缩失败，原历史或备份仍保留 |\n\n")
                 .append("## 协议模型及 JSON Schema\n\n")
                 .append("Schema 描述数据结构；运行时仍会独立验证输入。\n\n");
 

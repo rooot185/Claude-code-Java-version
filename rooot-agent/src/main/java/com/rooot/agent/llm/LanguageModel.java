@@ -25,9 +25,14 @@ public interface LanguageModel extends AutoCloseable {
     record Response(AssistantMessage message, String stopReason, Usage usage) {
     }
 
-    record Usage(int inputTokens, int outputTokens, long cacheReadInputTokens, long cacheCreationInputTokens) {
+    record Usage(int inputTokens, int outputTokens, long cacheReadInputTokens, long cacheCreationInputTokens,
+                 boolean available) {
+        public Usage(int inputTokens, int outputTokens, long cacheReadInputTokens, long cacheCreationInputTokens) {
+            this(inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, true);
+        }
+
         public static Usage empty() {
-            return new Usage(0, 0, 0, 0);
+            return new Usage(0, 0, 0, 0, false);
         }
     }
 }

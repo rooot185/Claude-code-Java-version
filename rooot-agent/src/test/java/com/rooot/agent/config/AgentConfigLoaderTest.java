@@ -61,4 +61,19 @@ class AgentConfigLoaderTest {
                 StandardCharsets.UTF_8);
         assertEquals("test-only-key", AgentConfigLoader.load(home, Map.of()).apiKey());
     }
+
+    @Test
+    void contextSettingsAreOptionalValidatedAndEnvironmentCanOverride() throws Exception {
+        Path directory = Files.createDirectories(home.resolve(".rooot"));
+        Files.writeString(directory.resolve("config.properties"),
+                "llm.api-key=test-only-key\ncontext.window-tokens=1000\ncontext.auto-compact-percent=80\n");
+        AgentConfig config = AgentConfigLoader.load(home, Map.of("ROOOT_CONTEXT_WINDOW_TOKENS", "2000",
+                "ROOOT_CONTEXT_AUTO_COMPACT_PERCENT", "0"));
+        assertEquals(2000L, config.contextWindow());
+        assertEquals(0, config.autoCompactPercent());
+        assertEquals(home.toAbsolutePath(), config.userHome());
+        assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home, Map.of("ROOOT_CONTEXT_WINDOW_TOKENS", "0")));
+        assertThrows(ConfigException.class, () -> AgentConfigLoader.load(home, Map.of("ROOOT_CONTEXT_AUTO_COMPACT_PERCENT", "101")));
+        assertFalse(config.toString().contains("test-only-key"));
+    }
 }

@@ -170,7 +170,8 @@ public final class SocketServer implements SmartLifecycle {
         try {
             var root = JsonCodec.readTree(frame);
             var method = root == null ? null : root.get("method");
-            return method != null && method.isString() && method.stringValue().equals("session.send_message");
+            return method != null && method.isString() && (method.stringValue().equals("session.send_message")
+                    || method.stringValue().equals("session.compact"));
         } catch (RuntimeException e) {
             // 非法消息仍交给分发器，统一返回标准 JSON-RPC 错误。
             return false;

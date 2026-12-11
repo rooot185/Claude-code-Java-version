@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.time.Instant;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -61,6 +63,15 @@ public final class SessionStore {
      * 必须在追加新的用户消息之前调用，以免把新消息当作损坏的尾部一起删除。
      */
     public List<Message> load() throws IOException {
+        return load(true);
+    }
+
+    /** 手动压缩必须先只读检查，不能在摘要失败之前悄悄修复或改写原文件。 */
+    public List<Message> loadForCompaction() throws IOException {
+        return load(false);
+    }
+
+    private List<Message> load(boolean allowRepair) throws IOException {
         if (!Files.exists(thread)) return new ArrayList<>();
         List<String> lines = Files.readAllLines(thread, StandardCharsets.UTF_8);
         List<Message> messages = new ArrayList<>();
@@ -98,12 +109,55 @@ public final class SessionStore {
             }
         }
         if (repair) {
+            if (!allowRepair) throw new IOException("会话历史尾部不完整，暂不能手动压缩");
             StringBuilder safe = new StringBuilder();
             for (Message message : messages) safe.append(JsonCodec.write(encode(message))).append('\n');
             replace(thread, safe.toString());
         }
         return messages;
     }
+
+    /** 自动压缩的摘要单独保存；成功落盘后调用方才替换内存消息。 */
+    public Path saveSummary(String summary) throws IOException {
+        // createTempFile 先原子创建唯一文件；失败清理时绝不能删除别人的同名摘要。
+        Path target = Files.createTempFile(directory, "summary_" + Instant.now().toEpochMilli() + "_", ".md");
+        try {
+            Files.writeString(target, summary + "\n", StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
+            return target;
+        } catch (IOException e) {
+            try { Files.deleteIfExists(target); } catch (IOException ignored) { }
+            throw e;
+        }
+    }
+
+    /**
+     * 先留原始备份，再用临时文件替换 thread；即使替换和恢复都失败，备份仍保留。
+     * 会话锁由 Core 持有，期间不会有另一条消息追加到这个文件。
+     */
+    public Path replaceWithSummary(List<Message> summaryMessages) throws IOException {
+        return replaceWithSummary(summaryMessages, (source, target) -> Files.copy(source, target), SessionStore::replace);
+    }
+
+    // 把文件操作作为参数便于测试真实的备份失败和替换失败；正常调用始终使用 JDK 文件操作。
+    Path replaceWithSummary(List<Message> summaryMessages, Backup backupOperation, Replacement replacement) throws IOException {
+        if (!Files.isRegularFile(thread)) throw new IOException("没有可备份的会话历史");
+        StringBuilder content = new StringBuilder();
+        for (Message message : summaryMessages) content.append(JsonCodec.write(encode(message))).append('\n');
+        Path backup = directory.resolve("thread_" + Instant.now().toEpochMilli() + "_"
+                + UUID.randomUUID().toString().substring(0, 8) + ".jsonl.bak");
+        backupOperation.copy(thread, backup);
+        try {
+            replacement.write(thread, content.toString());
+        } catch (IOException e) {
+            try { Files.copy(backup, thread, StandardCopyOption.REPLACE_EXISTING); }
+            catch (IOException restoreFailure) { e.addSuppressed(restoreFailure); }
+            throw e;
+        }
+        return backup;
+    }
+
+    @FunctionalInterface interface Backup { void copy(Path source, Path target) throws IOException; }
+    @FunctionalInterface interface Replacement { void write(Path target, String content) throws IOException; }
 
     /** 对外返回明确的字段，不依赖 Spring AI 内部对象的 JSON 形状。 */
     public static Map<String, Object> encode(Message message) {

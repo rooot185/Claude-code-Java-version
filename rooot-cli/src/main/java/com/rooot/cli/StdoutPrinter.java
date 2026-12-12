@@ -9,6 +9,7 @@ final class StdoutPrinter implements Consumer<JsonNode> {
     private final PrintStream out;
     private final PrintStream error;
     private boolean inline;
+    private String tokenRun = "";
 
     StdoutPrinter(PrintStream out, PrintStream error) {
         this.out = out;
@@ -18,12 +19,21 @@ final class StdoutPrinter implements Consumer<JsonNode> {
     @Override
     public void accept(JsonNode event) {
         switch (text(event, "type")) {
-            case "run.started" -> out.println("[run] " + text(event, "run_id"));
+            case "run.started" -> {
+                newlineIfNeeded();
+                out.println("[run] " + text(event, "run_id"));
+            }
             case "step.started" -> {
                 newlineIfNeeded();
                 out.println("[step " + text(event, "step") + "] planning...");
             }
             case "llm.token" -> {
+                String current = text(event, "run_id");
+                if (!tokenRun.isEmpty() && !tokenRun.equals(current)) {
+                    newlineIfNeeded();
+                    out.print("[run " + current + "] ");
+                }
+                tokenRun = current;
                 out.print(text(event, "token"));
                 out.flush();
                 inline = true;
@@ -32,10 +42,14 @@ final class StdoutPrinter implements Consumer<JsonNode> {
                 newlineIfNeeded();
                 out.println("[tool] " + text(event, "tool_name") + " " + text(event, "params"));
             }
-            case "tool.call_finished" -> out.println("[tool] " + text(event, "tool_name")
-                    + " done (" + text(event, "elapsed_ms") + " ms)");
-            case "tool.call_failed" -> error.println("[tool] " + text(event, "tool_name")
-                    + " failed: " + text(event, "error_message"));
+            case "tool.call_finished" -> {
+                newlineIfNeeded();
+                out.println("[tool] " + text(event, "tool_name") + " done (" + text(event, "elapsed_ms") + " ms)");
+            }
+            case "tool.call_failed" -> {
+                newlineIfNeeded();
+                error.println("[tool] " + text(event, "tool_name") + " failed: " + text(event, "error_message"));
+            }
             case "context.usage" -> {
                 newlineIfNeeded();
                 JsonNode known = event.get("known");

@@ -61,6 +61,9 @@ final class TuiState {
         Block complete = currentLlm.remove(runId);
         if (complete != null) complete.markdown = MarkdownRenderer.render(complete.text.toString());
         switch (type) {
+            case "skill.invoked" -> addText("◆ Skill /" + text(event, "skill_name"));
+            case "subagent.started" -> addText("  ↳ 子 Agent " + runId + " 开始：" + text(event, "description"));
+            case "subagent.finished" -> addText("  ↳ 子 Agent " + runId + " 结束：" + text(event, "status"));
             case "run.started" -> addText("▶ run " + text(event, "run_id") + "  " + text(event, "goal"));
             case "step.started" -> addText("  step " + text(event, "step") + " planning…");
             case "step.finished" -> addText("  step " + text(event, "step") + " done");

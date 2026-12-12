@@ -11,6 +11,11 @@
     <artifactId>rooot-agent</artifactId>
 
     <dependencies>
+        <!-- Skill 与角色的 YAML 文件使用成熟解析器，不自行实现 YAML 语法。 -->
+        <dependency>
+            <groupId>org.yaml</groupId>
+            <artifactId>snakeyaml</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.rooot</groupId>
             <artifactId>rooot-common</artifactId>

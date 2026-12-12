@@ -13,6 +13,9 @@ import com.rooot.agent.llm.TracingLanguageModel;
 import com.rooot.agent.session.SessionStore;
 import com.rooot.agent.tool.PermissionManager;
 import com.rooot.agent.tool.ToolAuthorization;
+import com.rooot.agent.subagent.SubagentManager;
+import com.rooot.agent.tool.AgentTool;
+import com.rooot.agent.skill.SkillLoader;
 import com.rooot.common.config.ConfigException;
 import com.rooot.common.protocol.JsonCodec;
 import com.rooot.common.trace.TraceSink;
@@ -52,6 +55,12 @@ public final class AgentService implements AutoCloseable {
     private final ContextWindowResolver windows = new ContextWindowResolver();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+    private List<AgentTool> externalTools = List.of();
+
+    public AgentService withExternalTools(List<AgentTool> tools) {
+        this.externalTools = List.copyOf(tools);
+        return this;
+    }
 
     public AgentService(EventHub hub) {
         this(hub, AgentConfigLoader::load, SpringAiLanguageModel::new, TraceSink.NONE, false, false, defaultRoot(), defaultPolicy());
@@ -101,6 +110,16 @@ public final class AgentService implements AutoCloseable {
 
     public Map<String, Object> create(JsonNode params) {
         return create(params, null);
+    }
+
+    public Map<String, Object> skills(JsonNode params) {
+        requireObject(params);
+        Path workspace = EventHub.checkedWorkspace(EventHub.requiredText(params, "workspace"));
+        try {
+            return Map.of("skills", new SkillLoader(workspace, Path.of(System.getProperty("user.home"))).listNames());
+        } catch (IOException e) {
+            throw new RpcException(-32003, "无法读取 Skill 目录");
+        }
     }
 
     public Map<String, Object> create(JsonNode params, RpcDispatcher.Connection connection) {
@@ -216,6 +235,7 @@ public final class AgentService implements AutoCloseable {
         synchronized (session) {
             if (session.busy) throw new RpcException(-32012, "会话正在处理消息");
             if (!session.status.equals("closed")) {
+                session.subagents.close();
                 session.status = "closed";
                 save(session);
                 publish("session.closed", session, null, Map.of());
@@ -283,11 +303,23 @@ public final class AgentService implements AutoCloseable {
             LanguageModel model = traceEnabled ? new TracingLanguageModel(actual, trace, runId, includePayload) : actual;
             var window = windows.resolve(config);
             AgentRunner runner = new AgentRunner(model, config.model(), config.maxSteps(), session.workspace, event -> {
-                if (event.type().equals("run.finished")) finished.set(true);
+                if (event.type().equals("run.finished") && runId.equals(event.runId())) finished.set(true);
                 hub.publish(event);
             }, System.err, hub.publicationLock(), session.owner == null
                     ? ToolAuthorization.ALLOW_ALL : permissions.forSession(session.id),
                     config.userHome(), window, config.autoCompactPercent());
+            ToolAuthorization authorization = session.owner == null ? ToolAuthorization.ALLOW_ALL : permissions.forSession(session.id);
+            Path configHome = config.userHome() == null ? Path.of(System.getProperty("user.home")) : config.userHome();
+            int timeout = AgentConfigLoader.subagentTimeoutSeconds(configHome, System.getenv());
+            List<AgentTool> allTools = new ArrayList<>(externalTools);
+            allTools.addAll(session.subagents.tools(runId, session.id, session.workspace, config.userHome(),
+                    config.model(), config.maxSteps(), window, config.autoCompactPercent(),
+                    childId -> {
+                        LanguageModel child = models.apply(config);
+                        return traceEnabled ? new TracingLanguageModel(child, trace, childId, includePayload) : child;
+                    }, authorization, hub::publish, System.err, hub.publicationLock(),
+                    Duration.ofSeconds(timeout)));
+            runner.withTools(allTools);
             runner.run(goal, runId, session.store, session.id);
         } catch (Exception e) {
             // 第三方异常可能含凭据；事件只发送稳定错误原因。
@@ -302,6 +334,7 @@ public final class AgentService implements AutoCloseable {
         synchronized (session) {
             session.busy = false;
             session.status = session.mode.equals("one_shot") ? "closed" : "waiting_for_input";
+            if (session.status.equals("closed")) session.subagents.close();
             try {
                 save(session);
             } catch (RuntimeException e) {
@@ -350,6 +383,7 @@ public final class AgentService implements AutoCloseable {
     }
 
     @Override public void close() {
+        sessions.values().forEach(session -> session.subagents.close());
         workers.shutdownNow();
         try { workers.awaitTermination(5, TimeUnit.SECONDS); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -362,6 +396,7 @@ public final class AgentService implements AutoCloseable {
         final SessionStore store;
         final String createdAt = Instant.now().toString();
         final List<String> runs = new ArrayList<>();
+        final SubagentManager subagents = new SubagentManager();
         String title;
         String status = "active";
         boolean busy;

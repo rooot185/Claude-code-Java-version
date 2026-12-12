@@ -1,11 +1,11 @@
 # RoootClaude 当前进度
 
-- **当前阶段：** 按用户明确要求，S6 在新的独立 worktree 完成实现和技术验收；S2、S3、S4、S5 的理解确认仍待完成，可在各自工作区继续学习。
-- **状态：** awaiting_confirmation（S6）；awaiting_confirmation（S5）；awaiting_confirmation（S4）；awaiting_confirmation（S3）；awaiting_confirmation（S2）。
+- **当前阶段：** 用户要求在新的独立 worktree 开发 S7；S2 至 S6 的理解确认仍分别保留，可在各自工作区继续学习。
+- **状态：** planning（S7）；awaiting_confirmation（S6）；awaiting_confirmation（S5）；awaiting_confirmation（S4）；awaiting_confirmation（S3）；awaiting_confirmation（S2）。
 - **负责人：** agent 负责实现和验证；用户决定技术选型、完成必要配置并在阶段结束后确认。
-- **已有材料：** 已通过浏览器阅读 S0 至 S6 教程，并只读查看 Python 参考实现对应的阶段分支。
+- **已有材料：** 已通过浏览器阅读 S0 至 S7 教程，并只读查看 Python 参考实现对应的阶段分支。
 - **已确认：** Java 21、Maven、Spring Boot 4.1.3、多模块、Java 原生 Socket、虚拟线程、Jackson 3，以及默认值 → 用户目录属性文件 → 系统环境变量的配置方式；`core.ping` 的 `client` 缺失或类型不正确返回 `-32602`；协议 Schema 和 Markdown 由模型生成并检查同步。
-- **Git 方式：** 使用本地 `stage/s0` 至 `stage/s7` 分支；S3、S4、S5 和 S6 按用户要求在独立 worktree 并行创建，其余阶段仍按确认后推进的约定。
+- **Git 方式：** 使用本地 `stage/s0` 至 `stage/s7` 分支；S3 至 S7 按用户要求在独立 worktree 并行创建，其余阶段仍按确认后推进的约定。
 - **方案确认：** 用户于 2026-12-03 回复“可以”，确认按 S0 方案开始实现；这不代表阶段完成确认。
 - **日志选择：** 用户于 2026-12-04 选择补充控制台与滚动文件日志，支持日志级别和文本/JSON 格式。
 - **当前验收状态：** 2026-12-04 执行 `mvn -B -ntp clean verify` 成功，规范协议文档末尾换行后再次执行 `mvn -B -ntp verify`，17 项测试通过；Windows 脚本、真实 ping、JSON 日志及停止后端口释放已手动验证；日志归档也经过解压验证。
@@ -112,5 +112,21 @@
 - **S6 第二次真实联调：** 根据用户授权另做一轮最多 4 次请求的隔离复验，实际 2 次普通请求、1 次自动摘要和 1 次手动摘要，均获 HTTP 200；任务成功且最终答复包含文件标记，摘要文件、备份和原始工具结果均存在。第二次临时目录已清理，真实密钥仅在代理内存中使用。两次合计 8 次模型请求。
 - **S6 临时文件清理：** 首次联调的测试 Core 已按专属路径与 PID 核实并停止，测试端口不再监听。Windows 自动审批以 `blocked by policy` 拒绝删除临时测试目录和配置文件；临时配置已清空至 0 字节，并检查剩余测试文件未包含模型密钥。
 - **S6 当前状态：** awaiting_confirmation；实现与技术验收完成，等待用户阅读、提问和确认理解。
-- **恢复动作：** 回答用户关于 S6 或之前各阶段的问题；只有用户确认理解后才继续 S7。S2 至 S5 的独立理解确认不因 S6 完成而自动通过。
-- **更新时间：** 2026-12-11。
+- **S6 原恢复约定：** 回答用户关于 S6 或之前各阶段的问题；原计划在确认 S6 后进入 S7。用户随后明确要求并行创建 S7，S2 至 S6 的独立理解确认不因此自动通过。
+- **S7 并行安排：** 用户随后明确要求开新 worktree 开发 S7；该请求不代表已经理解 S6。`C:/Users/Lenovo/.codex/worktrees/rooot-s7/RoootClaude` 位于 `stage/s7`，基于 S6 提交 `419e982`。
+- **S7 参考资料：** 已使用用户指定的浏览器访问并完整阅读 S7 语雀教程，通过 GitHub 比较参考 S6/S7，并只读检查 Python 的 Skills、子 Agent、MCP 等代码。
+- **S7 MCP 选择：** 用户认为 SDK 加自定义 TCP 适配和手写客户端两种方案过于底层，于 2026-12-11 选择 A：使用 Spring AI MCP Starter，支持 STDIO 和 Streamable HTTP，不兼容参考版自定义的原始 TCP。仍须验证工具适配、失败隔离及配置加载；用户配置和密钥不进入 Git。
+- **S7 Skills 选择：** 用户于 2026-12-12 选择 A：使用 SnakeYAML 加 Rooot 的 Skill 加载与编排，支持扁平 Markdown 和目录式 `SKILL.md`，用户 Skill 文件不纳入 Git。
+- **S7 子 Agent 选择：** 用户于 2026-12-12 选择 A：复用现有 AgentLoop 和 Java 21 虚拟线程，保留前台、后台和结果查询；角色权限、事件与资源生命周期已按后续确认实现。
+- **S7 后台任务生命周期：** 用户于 2026-12-12 选择 A：任务按会话管理，允许同一会话跨轮查询；关闭会话尝试取消未完成任务，进程重启后不自动恢复。仍需设计独立模型连接、事件和任务状态的生命周期。
+- **S7 审查角色选择：** 用户于 2026-12-12 选择 B：内建 reviewer 和 review Skill 沿用参考版，白名单保留 Bash，并走既有 S5 权限规则；用户已知 Bash 获准后可以修改文件。
+- **S7 角色配置选择：** 用户于 2026-12-12 选择 A：使用 YAML 描述角色并复用 SnakeYAML，不直接兼容参考版 TOML；默认角色无需配置，个人角色配置不纳入 Git。
+- **S7 角色模型字段：** 参考版加载 `model` 字段但子 Agent 直接复用父 provider，未找到根据该字段切换模型的实现；应避免误导用户认为填写后即可更换模型。
+- **S7 前台超时选择：** 用户于 2026-12-12 选择 B：前台子 Agent 默认等待 120 秒，可在本机配置调整；后台任务不受该等待上限约束。
+- **S7 实现：** 已完成 Skills 文件加载、斜杠命令和白名单；角色配置、前台/后台子 Agent 和会话范围结果查询；Spring AI MCP Starter 的 STDIO、Streamable HTTP 接入；TUI 事件、补全及 CLI 后台审批处理。学习说明见 `docs/s7-guide.md`。
+- **S7 自动化验证：** 全量 `mvn -B -ntp clean verify` 通过，共 106 项测试；随后修正 CLI 空闲期间处理后台审批，执行 `mvn -B -ntp -pl rooot-cli -am verify`，其 29 项测试通过。最后仅补充代码注释和学习说明。
+- **S7 MCP 与真实模型：** 通过官方测试服务实际连接 STDIO 和 Streamable HTTP，各发现 13 个工具；真实模型分别调用两种传输的 echo，审批允许后得到预期结果。另验证服务不可用时其他连接和 Core 正常启动，拒绝审批后工具未执行。
+- **S7 进程与终端验收：** 真实模型验证 `/review`、前台子 Agent、子 Agent 的 Bash 审批和后台跨轮结果查询；Windows 伪终端验证 Skill 补全、运行和退出。针对 CLI 后台审批修正，另在伪终端验证主 Agent 结束本轮后，后台子 Agent 的后续审批仍可处理。
+- **S7 清理：** 测试服务和测试 Core 已停止，临时模型配置副本已删除；用户的个人配置未加入 Git。
+- **S7 当前状态：** awaiting_confirmation；代码与技术验收完成，等待用户阅读、提问和确认理解。S2 至 S6 的理解确认仍分别保留。
+- **更新时间：** 2026-12-12。

@@ -80,9 +80,19 @@ public final class AgentLoop {
 
     /** 每轮先恢复有效历史，再保存本轮输入；系统提示每次按当前笔记重新构造。 */
     public Outcome run(String goal, SessionStore store) throws IOException {
+        return run(goal, store, null);
+    }
+
+    /** Skill 或角色可替换默认身份，历史仍然记录用户原始输入。 */
+    public Outcome run(String goal, SessionStore store, String systemPromptOverride) throws IOException {
+        return run(goal, store, systemPromptOverride, false);
+    }
+
+    public Outcome run(String goal, SessionStore store, String systemPromptOverride, boolean isolated) throws IOException {
         List<Message> history = new ArrayList<>();
         List<Message> previous = store == null ? List.of() : ContextHistory.prepare(store.load());
-        String system = ContextMemory.appendTo(SYSTEM_PROMPT, userHome, workspace, store);
+        String prompt = systemPromptOverride == null ? SYSTEM_PROMPT : systemPromptOverride;
+        String system = isolated ? prompt : ContextMemory.appendTo(prompt, userHome, workspace, store);
         history.add(new SystemMessage(system));
         history.addAll(previous);
         UserMessage user = new UserMessage(goal);
@@ -140,7 +150,7 @@ public final class AgentLoop {
 
             bus.publish(AgentEvent.of("step.finished", runId, Map.of("step", step)));
             if (reason.contains("end_turn")) {
-                return new Outcome("success", "", step);
+                return new Outcome("success", "", step, assistant.getText());
             }
             if (!reason.contains("tool_use")) {
                 // 例如 max_tokens 表示回答被截断，不能错误地宣布任务成功。
@@ -196,6 +206,9 @@ public final class AgentLoop {
         return percentage;
     }
 
-    public record Outcome(String status, String reason, int steps) {
+    public record Outcome(String status, String reason, int steps, String text) {
+        public Outcome(String status, String reason, int steps) {
+            this(status, reason, steps, "");
+        }
     }
 }

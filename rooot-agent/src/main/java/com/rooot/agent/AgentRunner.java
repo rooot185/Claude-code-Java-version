@@ -15,6 +15,8 @@ import com.rooot.agent.tool.TaskTools;
 import com.rooot.agent.tool.ToolRegistry;
 import com.rooot.agent.tool.ToolAuthorization;
 import com.rooot.agent.task.TaskManager;
+import com.rooot.agent.skill.SkillLoader;
+import com.rooot.agent.skill.SkillLoader.Skill;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
@@ -24,6 +26,9 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
+import java.util.Set;
+import com.rooot.agent.tool.AgentTool;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -42,6 +47,11 @@ public final class AgentRunner {
     private final Path userHome;
     private final Window window;
     private final int autoCompactPercent;
+    private List<AgentTool> extraTools = List.of();
+    private String rolePrompt;
+    private Set<String> roleTools;
+    private String parentRunId;
+    private String rootRunId;
 
     public AgentRunner(LanguageModel model, String modelName, int maxSteps, Path workingDirectory,
                        Consumer<AgentEvent> listener, PrintStream error) {
@@ -116,15 +126,29 @@ public final class AgentRunner {
         registry.register(new BashTool(workingDirectory));
         TaskTools.register(registry, new TaskManager(runDirectory));
         if (store != null) registry.register(new NoteSaveTool(store));
+        for (AgentTool tool : extraTools) registry.register(tool);
+        if (roleTools != null) registry.retainAllowed(roleTools);
+        Skill skill = null;
+        String skillArguments = "";
+        if (goal.startsWith("/")) {
+            String[] parts = goal.substring(1).split("\\s+", 2);
+            skill = new SkillLoader(realRoot, userHome).resolve(parts[0]);
+            if (skill != null) {
+                skillArguments = parts.length > 1 ? parts[1] : "";
+                if (!skill.allowedTools().isEmpty()) registry.retainAllowed(skill.allowedTools());
+            }
+        }
         EventBus bus = new EventBus();
         try (EventWriter writer = new EventWriter(eventsPath, error)) {
             bus.subscribe(event -> {
                 synchronized (publicationLock) {
                     // 顺序不能交换：回放只能看到已经写完的一整行。
                     AgentEvent published = event;
-                    if (sessionId != null) {
+                    if (sessionId != null || parentRunId != null) {
                         Map<String, Object> fields = new LinkedHashMap<>(event.fields());
-                        fields.put("session_id", sessionId);
+                        if (sessionId != null) fields.put("session_id", sessionId);
+                        if (parentRunId != null) fields.put("parent_run_id", parentRunId);
+                        if (rootRunId != null) fields.put("root_run_id", rootRunId);
                         published = new AgentEvent(event.type(), event.runId(), event.timestamp(), fields);
                     }
                     writer.accept(published);
@@ -132,10 +156,15 @@ public final class AgentRunner {
                 }
             });
             bus.publish(AgentEvent.of("run.started", runId, Map.of("goal", goal)));
+            if (skill != null) {
+                bus.publish(AgentEvent.of("skill.invoked", runId,
+                        Map.of("skill_name", skill.name(), "arguments", skillArguments)));
+            }
             AgentLoop.Outcome outcome;
             try {
                 outcome = new AgentLoop(model, modelName, registry, bus, runId, maxSteps, authorization,
-                        userHome, realRoot, window, autoCompactPercent).run(goal, store);
+                        userHome, realRoot, window, autoCompactPercent)
+                        .run(goal, store, skill == null ? rolePrompt : skill.render(skillArguments), rolePrompt != null);
             } catch (RuntimeException e) {
                 // 不把底层异常内容直接写到事件文件，避免意外记录认证信息。
                 outcome = new AgentLoop.Outcome("failed", "internal_error", 0);
@@ -147,7 +176,7 @@ public final class AgentRunner {
                 finished.put("reason", outcome.reason());
             }
             bus.publish(AgentEvent.of("run.finished", runId, finished));
-            return new Result(runId, outcome.status(), outcome.reason(), outcome.steps(), eventsPath);
+            return new Result(runId, outcome.status(), outcome.reason(), outcome.steps(), eventsPath, outcome.text());
         }
     }
 
@@ -160,6 +189,29 @@ public final class AgentRunner {
         return runId != null && runId.matches("[0-9]{8}-[0-9]{6}-[0-9a-f]{8}");
     }
 
-    public record Result(String runId, String status, String reason, int steps, Path eventsPath) {
+    /** 由 Core 在每次运行前注入外部及子 Agent 工具。 */
+    public AgentRunner withTools(List<AgentTool> tools) {
+        this.extraTools = List.copyOf(tools);
+        return this;
+    }
+
+    /** 子 Agent 从全新上下文开始，只注册角色允许的工具。 */
+    public AgentRunner withRole(String prompt, Set<String> tools) {
+        this.rolePrompt = prompt;
+        this.roleTools = Set.copyOf(tools);
+        return this;
+    }
+
+    public AgentRunner withParent(String parentRunId) {
+        this.parentRunId = parentRunId;
+        return this;
+    }
+
+    public AgentRunner withRoot(String rootRunId) {
+        this.rootRunId = rootRunId;
+        return this;
+    }
+
+    public record Result(String runId, String status, String reason, int steps, Path eventsPath, String text) {
     }
 }

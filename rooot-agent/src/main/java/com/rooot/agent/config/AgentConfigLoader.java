@@ -22,6 +22,30 @@ public final class AgentConfigLoader {
     private AgentConfigLoader() {
     }
 
+    /** 子 Agent 的前台等待时间独立配置，未配置时沿用教程的 120 秒。 */
+    public static int subagentTimeoutSeconds(Path userHome, Map<String, String> environment) {
+        Path path = userHome.resolve(".rooot/config.properties");
+        Properties values = new Properties();
+        if (Files.exists(path)) {
+            try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                reader.mark(1);
+                if (reader.read() != '\uFEFF') reader.reset();
+                values.load(reader);
+            } catch (IOException | IllegalArgumentException e) {
+                throw new ConfigException("无法读取用户配置文件: " + path, e);
+            }
+        }
+        String text = environment.getOrDefault("ROOOT_SUBAGENT_TIMEOUT_SECONDS",
+                values.getProperty("subagent.timeout-seconds", "120"));
+        try {
+            int seconds = Integer.parseInt(text.trim());
+            if (seconds <= 0) throw new NumberFormatException("not positive");
+            return seconds;
+        } catch (NumberFormatException | NullPointerException e) {
+            throw new ConfigException("subagent.timeout-seconds 必须是正整数", e);
+        }
+    }
+
     public static AgentConfig load() {
         return load(Path.of(System.getProperty("user.home")), System.getenv());
     }

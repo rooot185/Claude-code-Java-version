@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.ai.tool.definition.ToolDefinition;
 
 /** 工具名到本地实现的注册表；同时向模型提供名称、说明和参数结构。 */
@@ -18,6 +19,11 @@ public final class ToolRegistry {
 
     public AgentTool find(String name) {
         return tools.get(name);
+    }
+
+    /** 在向模型提供工具之前过滤，模型既看不到也无法调用白名单外的工具。 */
+    public void retainAllowed(Set<String> allowed) {
+        tools.keySet().retainAll(allowed);
     }
 
     public List<ToolDefinition> definitions() {

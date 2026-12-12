@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -117,7 +118,17 @@ public final class RoootCli {
                     while (true) {
                         out.print("> ");
                         out.flush();
-                        String line = lines.take();
+                        // 等待下一条消息时仍处理后台子 Agent 的输出和审批。
+                        String line = null;
+                        while (line == null) {
+                            if (!events.isEmpty()) processEvents(client, events, lines, printer, out, null, new AtomicBoolean(true));
+                            line = lines.poll();
+                            if (InputLines.EOF.equals(line)) { line = null; break; }
+                            if (line == null) {
+                                if (client.disconnected().isDone()) throw new IOException("Core 连接已断开");
+                                Thread.sleep(50);
+                            }
+                        }
                         if (line == null || line.strip().equals("/exit") || line.strip().equals("/quit")) break;
                         if (line.isBlank()) continue;
                         String command = line.strip();
@@ -169,7 +180,7 @@ public final class RoootCli {
                         client.close();
                     }
                 });
-                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*"),
+                client.call("event.subscribe", Map.of("topics", List.of("run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*", "skill.*", "subagent.*"),
                         "scope", "global"));
                 String workspace = Path.of("").toAbsolutePath().normalize().toString();
                 JsonNode result = client.call("agent.run", Map.of("goal", goal, "workspace", workspace));
@@ -209,28 +220,40 @@ public final class RoootCli {
     private static String processEvents(SocketClient client, BlockingQueue<JsonNode> events, InputLines input,
                                         StdoutPrinter printer, PrintStream out, String runId, AtomicBoolean done)
             throws IOException, InterruptedException {
-        JsonNode approval = null;
+        Map<String, JsonNode> approvals = new LinkedHashMap<>();
         boolean eof = false;
         String status = "";
-        while (done == null || !done.get() || !events.isEmpty()) {
+        while (done == null || !done.get() || !events.isEmpty() || !approvals.isEmpty()) {
             JsonNode event = events.poll(100, TimeUnit.MILLISECONDS);
-            if (event != null && (runId == null || runId.equals(StdoutPrinter.text(event, "run_id")))) {
+            if (event != null && (runId == null || runId.equals(StdoutPrinter.text(event, "run_id"))
+                    || runId.equals(StdoutPrinter.text(event, "parent_run_id"))
+                    || runId.equals(StdoutPrinter.text(event, "root_run_id")))) {
                 String type = StdoutPrinter.text(event, "type");
                 printer.accept(event);
+                if ("run.finished".equals(type) && !approvals.isEmpty()) {
+                    String first = approvals.keySet().iterator().next();
+                    String finishedRun = StdoutPrinter.text(event, "run_id");
+                    approvals.values().removeIf(request -> finishedRun.equals(StdoutPrinter.text(request, "run_id")));
+                    if (!approvals.containsKey(first) && !approvals.isEmpty()) {
+                        showApproval(out, approvals.values().iterator().next());
+                    }
+                }
                 if ("permission.requested".equals(type)) {
-                    approval = event;
-                    out.println("\n[审批] " + StdoutPrinter.text(event, "tool_name") + " " + event.get("params"));
-                    out.print("y=允许一次 a=始终允许 n=拒绝一次 d=始终拒绝 > ");
-                    out.flush();
-                } else if ("permission.resolved".equals(type) && approval != null
-                        && StdoutPrinter.text(approval, "request_id").equals(StdoutPrinter.text(event, "request_id"))) {
-                    approval = null;
-                } else if ("run.finished".equals(type)) {
+                    approvals.put(StdoutPrinter.text(event, "request_id"), event);
+                    if (approvals.size() == 1) showApproval(out, event);
+                } else if ("permission.resolved".equals(type)) {
+                    boolean first = !approvals.isEmpty() && approvals.keySet().iterator().next()
+                            .equals(StdoutPrinter.text(event, "request_id"));
+                    approvals.remove(StdoutPrinter.text(event, "request_id"));
+                    if (first && !approvals.isEmpty()) showApproval(out, approvals.values().iterator().next());
+                } else if ("run.finished".equals(type)
+                        && (runId == null || runId.equals(StdoutPrinter.text(event, "run_id")))) {
                     status = StdoutPrinter.text(event, "status");
                     if (done == null) return status;
                 }
             }
-            if (approval != null) {
+            if (!approvals.isEmpty()) {
+                JsonNode approval = approvals.values().iterator().next();
                 String answer = eof ? InputLines.EOF : input.poll();
                 if (answer != null) {
                     if (InputLines.EOF.equals(answer)) eof = true;
@@ -244,12 +267,19 @@ public final class RoootCli {
                         client.call("permission.respond", Map.of("request_id", StdoutPrinter.text(approval, "request_id"),
                                 "session_id", StdoutPrinter.text(approval, "session_id"), "decision", decision));
                     } catch (SocketClient.RemoteRpcException ignored) { /* 审批可能刚好超时。 */ }
-                    approval = null;
+                    approvals.remove(StdoutPrinter.text(approval, "request_id"));
+                    if (!approvals.isEmpty()) showApproval(out, approvals.values().iterator().next());
                 }
             }
             if (client.disconnected().isDone()) throw new IOException("Core 连接已断开");
         }
         return status;
+    }
+
+    private static void showApproval(PrintStream out, JsonNode event) {
+        out.println("\n[审批] " + StdoutPrinter.text(event, "tool_name") + " " + event.get("params"));
+        out.print("y=允许一次 a=始终允许 n=拒绝一次 d=始终拒绝 > ");
+        out.flush();
     }
 
     /** 唯一读取 stdin 的线程，避免多个审批和聊天输入争抢同一个流。 */

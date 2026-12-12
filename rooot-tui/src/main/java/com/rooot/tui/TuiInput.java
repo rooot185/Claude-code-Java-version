@@ -2,12 +2,16 @@ package com.rooot.tui;
 
 import com.googlecode.lanterna.input.KeyStroke;
 import com.googlecode.lanterna.input.KeyType;
+import java.util.List;
 
 /** 与屏幕绘制分开的输入状态机，便于用普通按键对象测试两种模式。 */
 final class TuiInput {
     private static final int MAX_CHARS = 65536;
     private final StringBuilder text = new StringBuilder();
     private boolean editing;
+    private volatile List<String> skills = List.of();
+
+    void skills(List<String> names) { skills = List.copyOf(names); }
 
     Result key(KeyStroke key, boolean canSend, boolean interactive) {
         Character character = key.getCharacter();
@@ -23,6 +27,15 @@ final class TuiInput {
             return new Result(false, false, null);
         }
         if (key.getKeyType() == KeyType.Escape) { editing = false; return new Result(true, false, null); }
+        if (key.getKeyType() == KeyType.Tab && text.toString().startsWith("/") && text.indexOf(" ") < 0) {
+            String prefix = text.substring(1);
+            List<String> matches = skills.stream().filter(name -> name.startsWith(prefix)).toList();
+            if (matches.size() == 1) {
+                text.setLength(0);
+                text.append('/').append(matches.getFirst()).append(' ');
+            }
+            return new Result(true, false, null);
+        }
         if (key.getKeyType() == KeyType.Enter) {
             if (!canSend || text.toString().isBlank()) return new Result(true, false, null);
             String content = text.toString();

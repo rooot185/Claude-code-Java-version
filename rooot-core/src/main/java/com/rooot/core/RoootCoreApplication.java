@@ -13,6 +13,14 @@ import com.rooot.core.events.EventHub;
 import com.rooot.core.rpc.InvalidParamsException;
 import com.rooot.core.rpc.RpcDispatcher;
 import com.rooot.core.transport.SocketServer;
+import com.rooot.agent.tool.AgentTool;
+import com.rooot.agent.tool.McpToolAdapter;
+import io.modelcontextprotocol.client.McpSyncClient;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+import org.springframework.beans.factory.ObjectProvider;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 import org.springframework.boot.SpringApplication;
@@ -41,6 +49,9 @@ public class RoootCoreApplication {
         SpringApplication application = new SpringApplication(RoootCoreApplication.class);
         application.setWebApplicationType(WebApplicationType.NONE);
         application.setBannerMode(Banner.Mode.OFF);
+        // 逐个初始化连接，单个 MCP 服务失败时仍可启动 Core。
+        application.setDefaultProperties(Map.of("spring.ai.mcp.client.initialized", "false",
+                "spring.config.import", "optional:file:${user.home}/.rooot/mcp.properties"));
         application.addListeners(new CoreLoggingListener(config));
         application.addInitializers(context -> context.getBeanFactory().registerSingleton("roootConfig", config));
         application.run(args);
@@ -87,8 +98,29 @@ public class RoootCoreApplication {
     }
 
     @Bean(destroyMethod = "close")
-    AgentService agentService(EventHub hub, TraceWriter trace, RoootConfig config) {
-        return new AgentService(hub, trace, config.traceEnabled(), config.traceIncludeLlmPayload());
+    AgentService agentService(EventHub hub, TraceWriter trace, RoootConfig config,
+                              ObjectProvider<List<McpSyncClient>> clients) {
+        List<AgentTool> tools = new ArrayList<>();
+        for (McpSyncClient client : clients.getIfAvailable(List::of)) {
+            try {
+                // Starter 构造客户端，本项目逐个初始化并发现工具；一个服务失败不影响其他服务。
+                if (client.getCurrentInitializationResult() == null) client.initialize();
+                var provider = SyncMcpToolCallbackProvider.builder().mcpClients(client)
+                        .toolNamePrefixGenerator((connection, tool) ->
+                                connection.clientInfo().title().replaceAll("[^a-zA-Z0-9_-]", "_")
+                                        + "__" + tool.name().replaceAll("[^a-zA-Z0-9_-]", "_"))
+                        .build();
+                var callbacks = provider.getToolCallbacks();
+                for (var callback : callbacks) tools.add(new McpToolAdapter(callback));
+                System.err.println("MCP 服务已连接，发现 " + callbacks.length + " 个工具");
+            } catch (RuntimeException e) {
+                // 第三方异常可能包含凭据，只记录稳定提示。
+                System.err.println("warning: MCP 服务连接或工具发现失败，已跳过");
+                client.close();
+            }
+        }
+        return new AgentService(hub, trace, config.traceEnabled(), config.traceIncludeLlmPayload())
+                .withExternalTools(tools);
     }
 
     /** Spring 启动和关闭时，会分别调用 SocketServer 的生命周期方法。 */
@@ -102,6 +134,7 @@ public class RoootCoreApplication {
         dispatcher.registerConnected("permission.respond", agent::respond);
         dispatcher.register("session.get_history", agent::history);
         dispatcher.register("session.close", agent::closeSession);
+        dispatcher.register("skill.list", agent::skills);
         dispatcher.registerConnected("event.subscribe", hub::subscribe);
         return new SocketServer(config.host(), config.port(), dispatcher, connection -> {
             hub.unsubscribe(connection);

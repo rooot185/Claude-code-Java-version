@@ -23,6 +23,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -100,7 +101,7 @@ public final class RoootTui {
         AtomicReference<String> currentSession = new AtomicReference<>();
         AtomicReference<Thread> sending = new AtomicReference<>();
         Thread network = Thread.ofVirtual().name("rooot-tui-connection").unstarted(
-                () -> connectionLoop(config, replay, workspace, state, stopping, current, currentSession, observe));
+                () -> connectionLoop(config, replay, workspace, state, input, stopping, current, currentSession, observe));
         Terminal.SignalHandler oldResize = terminal.handle(Terminal.Signal.WINCH, signal -> bridge.resized());
         boolean started = false;
         try {
@@ -246,6 +247,12 @@ public final class RoootTui {
     static void connectionLoop(RoootConfig config, String replay, Path workspace, TuiState state,
                                AtomicBoolean stopping, AtomicReference<SocketClient> current,
                                AtomicReference<String> currentSession, boolean observe) {
+        connectionLoop(config, replay, workspace, state, null, stopping, current, currentSession, observe);
+    }
+
+    static void connectionLoop(RoootConfig config, String replay, Path workspace, TuiState state, TuiInput input,
+                               AtomicBoolean stopping, AtomicReference<SocketClient> current,
+                               AtomicReference<String> currentSession, boolean observe) {
         while (!stopping.get()) {
             state.status("连接 Core 中 " + config.address());
             try (SocketClient client = SocketClient.connect(config.host(), config.port())) {
@@ -256,9 +263,20 @@ public final class RoootTui {
                     state.clearConversation();
                     session = client.call("session.create", Map.of("workspace", workspace.toString()))
                             .get("session_id").stringValue();
+                    if (input != null) {
+                        try {
+                            var names = client.call("skill.list", Map.of("workspace", workspace.toString())).get("skills");
+                            List<String> skills = new ArrayList<>();
+                            if (names != null && names.isArray()) names.forEach(name -> skills.add(name.stringValue()));
+                            input.skills(skills);
+                        } catch (SocketClient.RemoteRpcException e) {
+                            // 连接旧版 Core 时仍可对话，只关闭 Skill 补全。
+                            input.skills(List.of());
+                        }
+                    }
                 }
                 Map<String, Object> params = new LinkedHashMap<>();
-                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*"));
+                params.put("topics", List.of("session.*", "run.*", "step.*", "tool.*", "llm.*", "context.*", "log.*", "permission.*", "skill.*", "subagent.*"));
                 params.put("scope", observe ? "global" : "session:" + session);
                 if (replay != null) {
                     params.put("replay_from_run", replay);

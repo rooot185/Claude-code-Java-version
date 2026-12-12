@@ -11,6 +11,11 @@
     <artifactId>rooot-core</artifactId>
 
     <dependencies>
+        <!-- MCP 的连接和协议交给 Spring AI，工具权限仍由 Rooot 调用器处理。 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-mcp-client</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.rooot</groupId>
             <artifactId>rooot-common</artifactId>
